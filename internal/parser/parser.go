@@ -11,16 +11,23 @@ import (
 const (
 	ProtoSSH  = "ssh"
 	ProtoSFTP = "sftp"
+	ProtoGuac = "guac"
 )
 
-// TargetSpec is the normalized connection target extracted from client CLI arguments.
+// TargetSpec is the normalized connection target extracted from client CLI arguments or web ingress.
 type TargetSpec struct {
-	Proto    string `json:"proto"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	User     string `json:"user"`
-	Password string `json:"password,omitempty"`
-	InitDir  string `json:"init_dir,omitempty"`
+	Proto      string `json:"proto"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	User       string `json:"user"`
+	Password   string `json:"password,omitempty"`
+	InitDir    string `json:"init_dir,omitempty"`
+	Title      string `json:"title,omitempty"`
+	URL        string `json:"url,omitempty"`
+	Cookie     string `json:"cookie,omitempty"`
+	UseProxy   bool   `json:"use_proxy,omitempty"`
+	DialProxy  string `json:"-"`
+	ProxyToken string `json:"-"`
 }
 
 type Result struct {

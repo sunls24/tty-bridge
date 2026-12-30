@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -17,8 +16,6 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
-
-	"golang.org/x/term"
 
 	"github.com/sunls24/tty-bridge/internal/config"
 	"github.com/sunls24/tty-bridge/internal/hub"
@@ -48,12 +45,8 @@ func Run(args []string) int {
 	switch sub {
 	case "hub":
 		err = cmdHub(rest)
-	case "login":
-		err = cmdLogin(rest)
 	case "ls":
 		err = cmdLS(rest)
-	case "connect":
-		err = cmdConnect(rest)
 	case "send":
 		err = cmdSend(rest)
 	case "read":
@@ -74,6 +67,10 @@ func Run(args []string) int {
 		err = cmdClose(rest)
 	case "web":
 		err = cmdWeb(rest)
+	case "token":
+		err = cmdToken()
+	case "service":
+		err = cmdService(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", sub)
 		printUsage()
@@ -90,27 +87,27 @@ func Run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`tty-bridge - 通用堡垒机 SSH/SFTP 桥接工具
+	fmt.Print(`tty-bridge - 通用堡垒机终端与文件桥接工具
 
 终端:
-  ls [--json]                列出所有会话
-  exec <id> <cmd>            执行命令并返回输出与退出码
-  watch [-i] <id>            实时查看（-i 交互，Ctrl+] 脱离）
-  send <id> [text|--ctrl-c]  发送输入或控制符
-  read <id> [options]        按偏移/尾部或等待条件读取
-  web                        打开离线 Web 控制台
+  ls [--json]                  列出所有会话
+  exec <id> <cmd>              执行命令并返回输出与退出码
+  watch [-i] <id>              实时查看（-i 交互，Ctrl+] 脱离）
+  send <id> [text|--ctrl-c]    发送输入或控制符
+  read <id> [options]          按偏移/尾部或等待条件读取
+  web                          打开离线 Web 控制台
 
-文件 (SFTP):
-  sftp-ls <id> [dir]         列出远端目录
-  put <id> <local> <remote>  流式上传文件
-  get <id> <remote> <local>  流式下载文件
+文件:
+  sftp-ls <id> [dir]           列出远端目录
+  put <id> <local> <remote>    流式上传文件
+  get <id> <remote> <local>    流式下载文件
 
 管理:
-  hub [--listen cidr:port]   启动 Hub 服务端
-  login <hub-url>            登录并保存 Token
-  connect <client args>      手动接入 SSH/SFTP 会话
-  mode [bridge|passthrough]  切换原版客户端透传模式
-  close <id>                 关闭并移除会话
+  hub [--listen cidr:port]     启动 Hub 服务端
+  service <install|uninstall>  安装或卸载 macOS launchd 常驻服务
+  token                        输出本机 Hub Token
+  mode [bridge|passthrough]    切换原版客户端/网页透传模式
+  close [-a] <id...>           关闭指定或全部会话
 `)
 }
 
@@ -187,72 +184,20 @@ func cmdHub(args []string) error {
 	defer stop()
 
 	fmt.Printf("tty-bridge hub listening on: %s\n", strings.Join(addrs, ", "))
-	primary := addrs[len(addrs)-1]
-	fmt.Printf("client login: tty-bridge login http://%s\n", primary)
-	fmt.Printf("hub token (stored in ~/.tty-bridge/config.json): %s\n", cfg.Hub.Token)
+	if len(allSpecs) > 0 {
+		fmt.Printf("dynamic listen specs: %s\n", strings.Join(allSpecs, ", "))
+	}
+	fmt.Println("hub token: run 'tty-bridge token' to display (stored in ~/.tty-bridge/config.json)")
 
-	return srv.ServeListeners(ctx, addrs)
+	return srv.Serve(ctx, allSpecs, cfg.Hub.Port)
 }
 
-func cmdLogin(args []string) error {
-	// Accept --token-stdin either before or after <hub-url>.
-	var tokenStdin bool
-	var positional []string
-	for _, a := range args {
-		switch a {
-		case "--token-stdin", "-token-stdin":
-			tokenStdin = true
-		default:
-			if strings.HasPrefix(a, "-") {
-				return fmt.Errorf("unknown flag %q (usage: tty-bridge login <hub-url> [--token-stdin])", a)
-			}
-			positional = append(positional, a)
-		}
-	}
-	if len(positional) < 1 {
-		return fmt.Errorf("usage: tty-bridge login <hub-url> [--token-stdin]")
-	}
-	serverURL := strings.TrimRight(strings.TrimSpace(positional[0]), "/")
-	if !strings.HasPrefix(serverURL, "http://") && !strings.HasPrefix(serverURL, "https://") {
-		serverURL = "http://" + serverURL
-	}
-
-	var token string
-	if tokenStdin || !term.IsTerminal(int(os.Stdin.Fd())) {
-		sc := bufio.NewScanner(os.Stdin)
-		if sc.Scan() {
-			token = strings.TrimSpace(sc.Text())
-		}
-	} else {
-		fmt.Fprint(os.Stderr, "请输入 Hub Token（无回显）: ")
-		raw, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Fprintln(os.Stderr)
-		if err != nil {
-			return err
-		}
-		token = strings.TrimSpace(string(raw))
-	}
-	if token == "" {
-		return fmt.Errorf("empty token")
-	}
-
-	c := NewClient(serverURL, token)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := c.ListSessions(ctx); err != nil {
-		return fmt.Errorf("verify connection failed: %w", err)
-	}
-
-	cfg, err := config.Load()
+func cmdToken() error {
+	cfg, err := config.LoadOrInitHub()
 	if err != nil {
-		cfg = config.Default()
-	}
-	cfg.Client.ServerURL = serverURL
-	cfg.Client.Token = token
-	if err := config.Save(cfg); err != nil {
 		return err
 	}
-	fmt.Printf("已保存登录配置 -> %s\n", serverURL)
+	fmt.Println(cfg.Hub.Token)
 	return nil
 }
 
@@ -278,7 +223,7 @@ func cmdLS(args []string) error {
 		return enc.Encode(sessions)
 	}
 	if len(sessions) == 0 {
-		fmt.Println("当前没有会话。")
+		fmt.Println("当前没有会话")
 		return nil
 	}
 
@@ -286,18 +231,24 @@ func cmdLS(args []string) error {
 	fmt.Fprintln(tw, "ID\tSTATE\tTARGET\tUPTIME\tINFO")
 	for _, s := range sessions {
 		info := fmt.Sprintf("%dx%d", s.Cols, s.Rows)
-		if s.Proto == parser.ProtoSFTP {
+		if s.HasCapability("terminal") && s.HasCapability("file") {
+			info = fmt.Sprintf("%dx%d+file", s.Cols, s.Rows)
+		} else if s.Proto == parser.ProtoSFTP || (s.HasCapability("file") && !s.HasCapability("terminal")) {
 			info = truncateLeft(s.InitDir, 24)
 		}
 		if s.ClosedAt != nil && s.CloseReason != "" {
 			info = truncateRight(s.CloseReason, 28)
 		}
+		target := fmt.Sprintf("%s:%d", s.Host, s.Port)
+		if s.Title != "" && s.Title != target {
+			target = s.Title
+		}
 		uptime := time.Since(s.StartedAt).Truncate(time.Second).String()
 		if s.ClosedAt != nil {
 			uptime = s.ClosedAt.Sub(s.StartedAt).Truncate(time.Second).String()
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s:%d\t%s\t%s\n",
-			s.ID, s.State, s.Host, s.Port, uptime, info)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+			s.ID, s.State, target, uptime, info)
 	}
 	return tw.Flush()
 }
@@ -316,26 +267,6 @@ func truncateRight(s string, max int) string {
 		return s
 	}
 	return string(r[:max-3]) + "..."
-}
-
-func cmdConnect(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: tty-bridge connect <putty/winscp/ssh://.../sftp://... args>")
-	}
-	parsed := parser.Parse(args)
-	if parsed.Passthrough || parsed.Spec == nil {
-		return fmt.Errorf("unsupported arguments: %s", parsed.PassthroughReason)
-	}
-	c, err := makeClient()
-	if err != nil {
-		return err
-	}
-	meta, err := c.CreateSession(context.Background(), parsed.Spec)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("connected %s (%s://%s:%d user=%s)\n", meta.ID, meta.Proto, meta.Host, meta.Port, meta.User)
-	return nil
 }
 
 func cmdSend(args []string) error {
@@ -555,7 +486,7 @@ func cmdPut(args []string) error {
 	start := time.Now()
 	pr := &progressReader{r: f, total: fi.Size(), label: filepath.Base(localPath)}
 	written, err := c.SFTPUpload(ctx, id, remotePath, pr, fi.Size())
-	pr.finish()
+	pr.finish(err == nil)
 	if err != nil {
 		return err
 	}
@@ -636,7 +567,15 @@ func cmdSFTPLS(args []string) error {
 		if e.IsDir {
 			name += "/"
 		}
-		fmt.Fprintf(tw, "%s\t%10s\t%s\t%s\n", e.Mode, humanBytes(e.Size), e.ModTime.Format("2006-01-02 15:04"), name)
+		sizeStr := "-"
+		if !e.IsDir && e.Size >= 0 {
+			sizeStr = humanBytes(e.Size)
+		}
+		modStr := "-"
+		if !e.ModTime.IsZero() {
+			modStr = e.ModTime.Format("2006-01-02 15:04")
+		}
+		fmt.Fprintf(tw, "%s\t%10s\t%s\t%s\n", e.Mode, sizeStr, modStr, name)
 	}
 	return tw.Flush()
 }
@@ -663,18 +602,43 @@ func cmdMode(args []string) error {
 }
 
 func cmdClose(args []string) error {
-	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("usage: tty-bridge close <id>")
+	fs := flag.NewFlagSet("close", flag.ContinueOnError)
+	var all bool
+	fs.BoolVar(&all, "a", false, "close all sessions")
+	fs.BoolVar(&all, "all", false, "close all sessions")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	id := args[0]
+	ids := fs.Args()
+	if !all && len(ids) == 0 {
+		return fmt.Errorf("usage: tty-bridge close [-a] <id...>")
+	}
+	if all && len(ids) > 0 {
+		return fmt.Errorf("cannot combine -a with session ids")
+	}
+
 	c, err := makeClient()
 	if err != nil {
 		return err
 	}
-	if err := c.CloseSession(context.Background(), id); err != nil {
-		return err
+	if all {
+		n, err := c.CloseAllSessions(context.Background())
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			fmt.Println("当前没有会话")
+			return nil
+		}
+		fmt.Printf("closed all (%d)\n", n)
+		return nil
 	}
-	fmt.Println("closed:", id)
+	for _, id := range ids {
+		if err := c.CloseSession(context.Background(), id); err != nil {
+			return err
+		}
+		fmt.Println("closed:", id)
+	}
 	return nil
 }
 
@@ -737,9 +701,14 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func (p *progressReader) finish() {
-	if !p.lastPrint.IsZero() {
+func (p *progressReader) finish(ok bool) {
+	if p.lastPrint.IsZero() {
+		return
+	}
+	if ok {
 		fmt.Fprintf(os.Stderr, "\r上传 %s: 100.0%% (%s / %s)\n", p.label, humanBytes(p.read), humanBytes(p.total))
+	} else {
+		fmt.Fprintln(os.Stderr)
 	}
 }
 

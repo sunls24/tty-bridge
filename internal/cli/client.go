@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -116,6 +117,14 @@ func (c *Client) CreateSession(ctx context.Context, spec *parser.TargetSpec) (se
 
 func (c *Client) CloseSession(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/sessions/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *Client) CloseAllSessions(ctx context.Context) (int, error) {
+	var resp struct {
+		Closed int `json:"closed"`
+	}
+	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/sessions", nil, &resp)
+	return resp.Closed, err
 }
 
 func (c *Client) Send(ctx context.Context, id string, payload []byte) (int, int64, error) {
@@ -375,9 +384,12 @@ func (c *Client) StreamWS(ctx context.Context, id string, tail int, interactive 
 		if err != nil {
 			return fmt.Errorf("enter raw terminal mode: %w", err)
 		}
+		var detached atomic.Bool
 		defer func() {
 			_ = term.Restore(stdinFd, oldState)
-			fmt.Fprintf(out, "\r\n\033[33m[tty-bridge] 已脱离 %s（远端会话保持在线）\033[0m\r\n", id)
+			if detached.Load() || ctx.Err() != nil {
+				fmt.Fprintf(out, "\r\n\033[33m[tty-bridge] 已脱离 %s（远端会话保持在线）\033[0m\r\n", id)
+			}
 		}()
 
 		fmt.Fprintf(out, "\033[1;33m[tty-bridge] 交互模式已接入 %s（按 Ctrl+] 脱离，不关闭远端会话）\033[0m\r\n", id)
@@ -410,6 +422,7 @@ func (c *Client) StreamWS(ctx context.Context, id string, tail int, interactive 
 							_ = conn.WriteMessage(websocket.BinaryMessage, chunk[:idx])
 							wsWriteMu.Unlock()
 						}
+						detached.Store(true)
 						cancel()
 						return
 					}

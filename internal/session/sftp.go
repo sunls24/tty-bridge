@@ -37,7 +37,6 @@ type SFTPSession struct {
 	closeReason string
 
 	stopKA    chan struct{}
-	done      chan struct{}
 	closeOnce sync.Once
 	onClose   func(id string)
 }
@@ -78,7 +77,6 @@ func NewSFTPSession(ctx context.Context, id string, spec *parser.TargetSpec, onC
 		sftpClient: sftpClient,
 		alive:      true,
 		stopKA:     make(chan struct{}),
-		done:       make(chan struct{}),
 		onClose:    onClose,
 	}
 
@@ -113,7 +111,6 @@ func (s *SFTPSession) markClosed(reason string) {
 		_ = s.sftpClient.Close()
 		_ = s.sshClient.Close()
 
-		close(s.done)
 		if s.onClose != nil {
 			s.onClose(s.id)
 		}
@@ -127,8 +124,6 @@ func (s *SFTPSession) Close(reason string) {
 	s.markClosed(reason)
 }
 
-func (s *SFTPSession) Done() <-chan struct{} { return s.done }
-
 func (s *SFTPSession) Meta() Meta {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -137,16 +132,17 @@ func (s *SFTPSession) Meta() Meta {
 		st = StateClosed
 	}
 	return Meta{
-		ID:          s.id,
-		Proto:       parser.ProtoSFTP,
-		Host:        s.host,
-		Port:        s.port,
-		User:        s.user,
-		InitDir:     s.initDir,
-		State:       st,
-		StartedAt:   s.started,
-		ClosedAt:    s.closedAt,
-		CloseReason: s.closeReason,
+		ID:           s.id,
+		Proto:        parser.ProtoSFTP,
+		Capabilities: []string{CapFile},
+		Host:         s.host,
+		Port:         s.port,
+		User:         s.user,
+		InitDir:      s.initDir,
+		State:        st,
+		StartedAt:    s.started,
+		ClosedAt:     s.closedAt,
+		CloseReason:  s.closeReason,
 	}
 }
 
@@ -210,17 +206,9 @@ func (s *SFTPSession) Upload(ctx context.Context, remotePath string, r io.Reader
 		return 0, fmt.Errorf("create remote %s: %w", remotePath, err)
 	}
 
-	stopCancel := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = f.Close()
-		case <-stopCancel:
-		}
-	}()
-
+	stop := context.AfterFunc(ctx, func() { _ = f.Close() })
 	n, copyErr := io.Copy(f, &ctxReader{ctx: ctx, r: r})
-	close(stopCancel)
+	stop()
 	closeErr := f.Close()
 	if copyErr != nil {
 		return n, copyErr
@@ -232,7 +220,10 @@ func (s *SFTPSession) Upload(ctx context.Context, remotePath string, r io.Reader
 }
 
 // OpenRead opens a regular remote file and verifies it is not a directory before streaming.
-func (s *SFTPSession) OpenRead(remotePath string) (*sftp.File, FileEntry, error) {
+func (s *SFTPSession) OpenRead(ctx context.Context, remotePath string) (io.ReadCloser, FileEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, FileEntry{}, err
+	}
 	if err := s.ensureAlive(); err != nil {
 		return nil, FileEntry{}, err
 	}
@@ -260,32 +251,4 @@ func (s *SFTPSession) OpenRead(remotePath string) (*sftp.File, FileEntry, error)
 		IsDir:   false,
 		ModTime: fi.ModTime(),
 	}, nil
-}
-
-// StreamFile copies an already-opened SFTP file with context cancellation support.
-func StreamFile(ctx context.Context, f *sftp.File, w io.Writer) (int64, error) {
-	defer f.Close()
-	stopCancel := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = f.Close()
-		case <-stopCancel:
-		}
-	}()
-	n, err := io.Copy(w, &ctxReader{ctx: ctx, r: f})
-	close(stopCancel)
-	return n, err
-}
-
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *ctxReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
 }

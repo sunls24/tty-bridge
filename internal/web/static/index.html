@@ -4,56 +4,98 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>tty-bridge 控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2334d399'/%3E%3Cstop offset='1' stop-color='%230d9488'/%3E%3C/linearGradient%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23334155' stop-opacity='.94'/%3E%3Cstop offset='1' stop-color='%231e293b' stop-opacity='.97'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='42' y='10' width='78' height='78' rx='20' fill='url(%23g)'/%3E%3Ccircle cx='98.5' cy='30.5' r='6.5' fill='%23fff' fill-opacity='.92'/%3E%3Crect x='8' y='40' width='78' height='78' rx='20' fill='url(%23s)'/%3E%3Cpath d='M33 61l20 18-20 18' fill='none' stroke='%23fff' stroke-width='11' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/xterm.css">
   <style>
     :root {
-      --bg: #0d1117; --panel: #161b22; --border: #30363d;
-      --text: #e6edf3; --muted: #8b949e; --accent: #2f81f7;
-      --green: #3fb950; --red: #f85149; --amber: #d29922;
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --panel: #f6f8fa;
+      --hover: #eef1f5;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #656d76;
+      --accent: #0969da;
+      --accent-hover: #0860ca;
+      --active-bg: #ddf4ff;
+      --link: #0969da;
+      --green: #1a7f37;
+      --red: #cf222e;
+      --amber: #9a6700;
+      --warn-bg: #fff8c5;
+      --warn-text: #7d4e00;
+      --danger-bg: #ffebe9;
+      --danger-text: #cf222e;
+      --ro-text: #0969da;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --panel: #161b22;
+        --hover: #21262d;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #2f81f7;
+        --accent-hover: #388bfd;
+        --active-bg: #132238;
+        --link: #79c0ff;
+        --green: #3fb950;
+        --red: #f85149;
+        --amber: #d29922;
+        --warn-bg: #3d2c00;
+        --warn-text: #f0c050;
+        --danger-bg: #3d1214;
+        --danger-text: #ff8079;
+        --ro-text: #79c0ff;
+      }
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .app { display: flex; height: 100vh; overflow: hidden; }
-    .sidebar { width: 196px; min-width: 180px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+    .sidebar { width: 204px; min-width: 184px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
     .brand { height: 46px; padding: 0 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .brand h1 { margin: 0; font-size: 15px; font-weight: 600; }
-    .btn { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
-    .btn:hover { background: #30363d; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 500; line-height: 1.2; }
+    .btn:hover { background: var(--hover); }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .btn.warn { background: #3d2c00; border-color: var(--amber); color: #f0c050; }
-    .btn.danger { background: #3d1214; border-color: var(--red); color: #ff8079; }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.warn { background: var(--warn-bg); border-color: var(--amber); color: var(--warn-text); }
+    .btn.danger { background: var(--danger-bg); border-color: var(--red); color: var(--danger-text); }
     .mode-bar { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); }
     .sessions { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
     .sess-item { padding: 8px 9px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: var(--bg); }
-    .sess-item.active { border-color: var(--accent); background: #132238; }
+    .sess-item:hover { background: var(--hover); }
+    .sess-item.active { border-color: var(--accent); background: var(--active-bg); }
     .sess-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
     .sess-id { font-weight: 600; display: flex; align-items: center; gap: 6px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
     .dot.alive { background: var(--green); }
     .dot.closed { background: var(--muted); }
-    .badge { font-size: 10px; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); }
+    .badge { font-size: 10px; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); background: var(--panel); }
     .sess-meta { margin-top: 3px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
     .toolbar { height: 46px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .toolbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; }
     .toolbar-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
-    .pill.ro { border-color: var(--accent); color: #79c0ff; }
-    .pill.rw { border-color: var(--amber); color: #f0c050; }
-    .toolbar-right { display: flex; align-items: center; gap: 6px; }
-    .stage { flex: 1; position: relative; overflow: auto; background: #000; }
-    .term-host { min-height: 100%; padding: 8px 10px; }
-    .term-host.takeover { height: 100%; overflow: hidden; }
-    .empty { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--muted); flex-direction: column; gap: 8px; background: var(--bg); }
+    .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; background: var(--bg); }
+    .pill.ro { border-color: var(--accent); color: var(--ro-text); }
+    .pill.rw { border-color: var(--amber); color: var(--warn-text); background: var(--warn-bg); }
+    .toolbar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .stage { flex: 1; position: relative; overflow: auto; background: var(--bg); }
+    .term-host { min-height: 100%; min-width: fit-content; padding: 8px 10px; background: #0d1117; }
+    .term-host.takeover { height: 100%; width: 100%; min-width: 0; overflow: hidden; }
+    .empty { height: 100%; padding: 0 24px; text-align: center; display: flex; align-items: center; justify-content: center; color: var(--muted); flex-direction: column; gap: 8px; background: var(--bg); }
     .sftp-pane { padding: 16px; background: var(--bg); min-height: 100%; }
     .sftp-bar { display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap; }
-    .sftp-bar input[type=text] { flex: 1; min-width: 200px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; }
+    .sftp-bar input[type=text] { flex: 1; min-width: 200px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; outline: none; }
+    .sftp-bar input[type=text]:focus { border-color: var(--accent); background: var(--bg); }
     .sftp-status { min-height: 18px; margin-bottom: 4px; padding-left: 8px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
     th { color: var(--muted); font-weight: 500; }
-    tr:hover td { background: #161b22; }
-    a.file-link { color: #79c0ff; text-decoration: none; cursor: pointer; }
+    tr:hover td { background: var(--panel); }
+    a.file-link { color: var(--link); text-decoration: none; cursor: pointer; }
     a.file-link:hover { text-decoration: underline; }
   </style>
 </head>
@@ -62,10 +104,11 @@
   <aside class="sidebar">
     <div class="brand">
       <h1>tty-bridge</h1>
+      <button class="btn" id="btnCloseAll" style="display:none">全部关闭</button>
     </div>
     <div class="mode-bar">
       <span>模式：<strong id="modeText">-</strong></span>
-      <button class="btn" id="btnToggleMode">切换</button>
+      <button class="btn" id="btnToggleMode">切为透传</button>
     </div>
     <div class="sessions" id="sessionList"></div>
   </aside>
@@ -73,11 +116,12 @@
   <main class="main">
     <div class="toolbar">
       <div class="toolbar-left">
-        <span class="toolbar-title" id="curTitle">未选择会话</span>
+        <span class="toolbar-title" id="curTitle"></span>
         <span class="pill" id="curSize" style="display:none"></span>
         <span class="pill ro" id="curLock" style="display:none">只读观察</span>
       </div>
       <div class="toolbar-right" id="toolbarActions" style="display:none">
+        <button class="btn" id="btnSwitchView" style="display:none">文件</button>
         <button class="btn" id="btnTakeover">接管输入</button>
         <button class="btn" id="btnCtrlC" style="display:none">Ctrl+C</button>
         <button class="btn" id="btnClose">关闭会话</button>
@@ -86,14 +130,14 @@
 
     <div class="stage" id="stage">
       <div class="empty" id="emptyState">
-        <div>在堡垒机点击 PuTTY / WinSCP 后，会话会自动出现在左侧列表</div>
-        <div style="font-size:12px">SSH 默认只读实时镜像，避免误触；需要输入时点右上角「接管输入」</div>
+        <div>在堡垒机点击本地工具或 HTML5 登录后，会话会自动出现在左侧列表</div>
+        <div style="font-size:12px">终端默认只读实时镜像，避免误触；需要输入时点右上角「接管输入」</div>
       </div>
       <div class="term-host" id="termHost" style="display:none"></div>
       <div class="sftp-pane" id="sftpPane" style="display:none">
         <div class="sftp-bar">
           <button class="btn" id="btnSftpUp">上级</button>
-          <input type="text" id="sftpPath" placeholder="/root">
+          <input type="text" id="sftpPath" placeholder="/">
           <button class="btn" id="btnSftpGo">进入</button>
           <label class="btn primary">上传文件<input type="file" id="sftpUploadInput" style="display:none"></label>
         </div>
@@ -114,6 +158,8 @@
   const state = {
     sessions: [],
     selectedId: null,
+    activeView: 'terminal',
+    sftpLoadedFor: null,
     mode: 'bridge',
     takeover: false,
     ws: null,
@@ -121,7 +167,8 @@
     fit: null,
     serverCols: 220,
     serverRows: 50,
-    sftpDir: ''
+    sftpDir: '',
+    sftpSeq: 0
   };
 
   const $ = (id) => document.getElementById(id);
@@ -130,7 +177,7 @@
     const res = await fetch(url, opts);
     if (res.status === 401) {
       resetToEmpty();
-      $('emptyState').innerHTML = '<div>登录态已失效，请在终端重新执行 <code>tty-bridge web</code></div>';
+      $('emptyState').innerHTML = '<div>登录态已失效，请在终端重新执行 <code>ttyb web</code></div>';
       throw new Error('unauthorized');
     }
     if (!res.ok) throw new Error(await res.text());
@@ -138,7 +185,17 @@
     return ct.includes('application/json') ? res.json() : res.text();
   }
 
+  function hasCap(s, cap) {
+    return Boolean(s && Array.isArray(s.capabilities) && s.capabilities.includes(cap));
+  }
+
+  function displayTarget(s) {
+    if (!s) return '';
+    return s.title || `${s.host}:${s.port}`;
+  }
+
   function renderList() {
+    $('btnCloseAll').style.display = state.sessions.length ? '' : 'none';
     const el = $('sessionList');
     if (!state.sessions.length) {
       el.innerHTML = '<div style="color:var(--muted);padding:12px;text-align:center">暂无会话</div>';
@@ -155,8 +212,8 @@
           <span class="sess-id"><span class="dot ${s.state}"></span>${esc(s.id)}</span>
           <span class="badge">${esc(s.proto)}</span>
         </div>
-        <div class="sess-meta">${esc(s.host)}:${s.port}</div>
-        ${s.state === 'alive' ? '' : `<div class="sess-meta">已断开: ${esc(s.close_reason || 'closed')}</div>`}
+        <div class="sess-meta">${esc(displayTarget(s))}</div>
+        ${s.state === 'alive' ? '' : `<div class="sess-meta">已断开 · ${esc(s.close_reason || '已关闭')}</div>`}
       `;
       el.appendChild(div);
     }
@@ -167,34 +224,56 @@
   }
 
   function formatSize(n) {
-    if (n == null || n < 1024) return `${n ?? 0} B`;
+    if (n == null || n < 0) return '-';
+    if (n < 1024) return `${n} B`;
     const units = ['KiB', 'MiB', 'GiB', 'TiB'];
     let v = n / 1024, i = 0;
     while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
     return `${v.toFixed(1)} ${units[i]}`;
   }
 
+  function formatTime(t) {
+    if (!t || String(t).startsWith('0001-')) return '-';
+    return String(t).slice(0, 19).replace('T', ' ');
+  }
+
   function currentSession() {
     return state.sessions.find((s) => s.id === state.selectedId) || null;
+  }
+
+  function updateModeBar() {
+    const isPass = state.mode === 'passthrough';
+    $('modeText').textContent = isPass ? '透传' : '桥接';
+    $('btnToggleMode').textContent = isPass ? '切为桥接' : '切为透传';
   }
 
   function updateToolbar() {
     const s = currentSession();
     if (!s) {
-      $('curTitle').textContent = '未选择会话';
+      $('curTitle').textContent = '';
       $('curTitle').title = '';
       $('curSize').style.display = 'none';
       $('curLock').style.display = 'none';
       $('toolbarActions').style.display = 'none';
+      $('btnSwitchView').style.display = 'none';
       return;
     }
-    $('curTitle').textContent = `${s.id} · ${s.host}:${s.port}`;
+    $('curTitle').textContent = `${s.id} · ${displayTarget(s)}`;
     $('curTitle').title = `${s.user ? s.user + '@' : ''}${s.host}:${s.port}`;
     $('toolbarActions').style.display = 'flex';
     $('btnClose').textContent = s.state === 'alive' ? '关闭会话' : '移除记录';
     $('btnClose').className = s.state === 'alive' ? 'btn' : 'btn danger';
 
-    if (s.proto === 'ssh') {
+    const canTerm = hasCap(s, 'terminal');
+    const canFile = hasCap(s, 'file');
+    if (canTerm && canFile) {
+      $('btnSwitchView').style.display = '';
+      $('btnSwitchView').textContent = state.activeView === 'terminal' ? '文件' : '终端';
+    } else {
+      $('btnSwitchView').style.display = 'none';
+    }
+
+    if (canTerm && state.activeView === 'terminal') {
       $('curSize').style.display = '';
       $('curSize').textContent = `${state.serverCols}×${state.serverRows}`;
       $('curLock').style.display = '';
@@ -212,6 +291,30 @@
     }
   }
 
+  function applyActiveView() {
+    const s = currentSession();
+    if (!s) return;
+    if (state.activeView === 'terminal' && hasCap(s, 'terminal')) {
+      $('sftpPane').style.display = 'none';
+      $('termHost').style.display = 'block';
+      if (state.takeover) {
+        syncTakeoverResize();
+        if (state.term) state.term.focus();
+      }
+    } else if (hasCap(s, 'file')) {
+      $('termHost').style.display = 'none';
+      $('sftpPane').style.display = 'block';
+      if (state.sftpLoadedFor !== s.id) {
+        state.sftpLoadedFor = s.id;
+        state.sftpDir = s.init_dir || '/';
+        $('sftpPath').value = state.sftpDir;
+        $('sftpBody').innerHTML = '';
+        loadSFTP(state.sftpDir);
+      }
+    }
+    updateToolbar();
+  }
+
   function disposeTerminal() {
     if (state.ws) {
       const old = state.ws;
@@ -227,6 +330,9 @@
   function resetToEmpty() {
     disposeTerminal();
     state.selectedId = null;
+    state.sftpLoadedFor = null;
+    $('sftpBody').innerHTML = '';
+    $('sftpStatus').textContent = '';
     $('termHost').style.display = 'none';
     $('sftpPane').style.display = 'none';
     $('emptyState').style.display = 'flex';
@@ -236,30 +342,25 @@
   function selectSession(id) {
     const target = state.sessions.find((s) => s.id === id);
     if (!target) return;
+    const canTerm = hasCap(target, 'terminal');
     if (state.selectedId === id) {
-      if (target.proto === 'sftp') return;
+      if (!canTerm) return;
       if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
     }
     disposeTerminal();
     state.selectedId = id;
+    state.sftpLoadedFor = null;
+    state.activeView = canTerm ? 'terminal' : 'file';
     const s = currentSession();
     renderList();
-    updateToolbar();
     if (!s) return;
 
     $('emptyState').style.display = 'none';
-    if (s.proto === 'ssh') {
-      $('sftpPane').style.display = 'none';
-      $('termHost').style.display = 'block';
+    if (canTerm) {
       $('termHost').className = 'term-host';
       openSSHStream(s);
-    } else {
-      $('termHost').style.display = 'none';
-      $('sftpPane').style.display = 'block';
-      state.sftpDir = s.init_dir || '.';
-      $('sftpPath').value = state.sftpDir;
-      loadSFTP(state.sftpDir);
     }
+    applyActiveView();
   }
 
   function openSSHStream(sess) {
@@ -274,7 +375,7 @@
       scrollback: 5000,
       fontFamily: 'Menlo, Monaco, Consolas, monospace',
       fontSize: 13,
-      theme: { background: '#000000' }
+      theme: { background: '#0d1117' }
     });
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
@@ -314,7 +415,8 @@
         } else if (msg.type === 'closed') {
           closedByServer = true;
           exitTakeover();
-          term.write(`\r\n\x1b[33m[tty-bridge] 会话已关闭: ${msg.reason || ''}\x1b[0m\r\n`);
+          const detail = msg.reason ? `: ${msg.reason}` : '';
+          term.write(`\r\n\x1b[33m[tty-bridge] 会话已关闭${detail}\x1b[0m\r\n`);
           refreshAll();
         } else if (msg.type === 'dropped') {
           closedByServer = true;
@@ -351,7 +453,7 @@
   }
 
   function syncTakeoverResize() {
-    if (!state.takeover || !state.fit || !state.term || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    if (!state.takeover || state.activeView !== 'terminal' || !state.fit || !state.term || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     state.fit.fit();
     const { cols, rows } = state.term;
     state.serverCols = cols;
@@ -359,6 +461,13 @@
     state.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
     updateToolbar();
   }
+
+  $('btnSwitchView').onclick = () => {
+    const s = currentSession();
+    if (!s || !hasCap(s, 'terminal') || !hasCap(s, 'file')) return;
+    state.activeView = state.activeView === 'terminal' ? 'file' : 'terminal';
+    applyActiveView();
+  };
 
   $('btnTakeover').onclick = () => {
     if (!state.term) return;
@@ -385,10 +494,24 @@
     }
   };
 
+  $('btnCloseAll').onclick = async () => {
+    if (!state.sessions.length) return;
+    const alive = state.sessions.filter((s) => s.state === 'alive').length;
+    if (alive > 0 && !confirm(`确认关闭全部 ${state.sessions.length} 个会话？`)) return;
+    try {
+      await api('/api/v1/sessions', { method: 'DELETE' });
+    } catch (err) {
+      if (err.message !== 'unauthorized') alert('关闭失败: ' + err.message);
+      return;
+    }
+    resetToEmpty();
+    await refreshAll();
+  };
+
   $('btnClose').onclick = async () => {
     const s = currentSession();
     if (!s) return;
-    if (s.state === 'alive' && !confirm(`确认关闭会话 ${s.id}？远端连接将立即断开。`)) return;
+    if (s.state === 'alive' && !confirm(`确认关闭会话 ${s.id}？`)) return;
     const id = s.id;
     try {
       await api(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -408,14 +531,17 @@
       body: JSON.stringify({ mode: next })
     });
     state.mode = r.mode;
-    $('modeText').textContent = state.mode;
+    updateModeBar();
   };
 
   async function loadSFTP(dir) {
-    if (!state.selectedId) return;
+    const sid = state.selectedId;
+    if (!sid) return;
+    const seq = ++state.sftpSeq;
     $('sftpStatus').textContent = '加载中...';
     try {
-      const r = await api(`/api/v1/sessions/${encodeURIComponent(state.selectedId)}/sftp/ls?path=${encodeURIComponent(dir)}`);
+      const r = await api(`/api/v1/sessions/${encodeURIComponent(sid)}/sftp/ls?path=${encodeURIComponent(dir)}`);
+      if (state.selectedId !== sid || state.sftpSeq !== seq) return;
       state.sftpDir = r.path;
       $('sftpPath').value = r.path;
       $('sftpStatus').textContent = `${(r.entries || []).length} 项`;
@@ -424,12 +550,12 @@
       for (const e of (r.entries || [])) {
         const full = (r.path.endsWith('/') ? r.path : r.path + '/') + e.name;
         const tr = document.createElement('tr');
-        const dlUrl = `/api/v1/sessions/${encodeURIComponent(state.selectedId)}/sftp/file?path=${encodeURIComponent(full)}`;
+        const dlUrl = `/api/v1/sessions/${encodeURIComponent(sid)}/sftp/file?path=${encodeURIComponent(full)}`;
         tr.innerHTML = `
           <td>${e.is_dir ? `<a class="file-link" data-dir="${esc(full)}">${esc(e.name)}/</a>` : esc(e.name)}</td>
           <td>${esc(e.mode)}</td>
           <td>${e.is_dir ? '-' : formatSize(e.size)}</td>
-          <td>${esc(e.mod_time ? String(e.mod_time).slice(0, 19).replace('T', ' ') : '')}</td>
+          <td>${esc(formatTime(e.mod_time))}</td>
           <td>${e.is_dir ? '' : `<a class="file-link" href="${dlUrl}">下载</a>`}</td>
         `;
         const link = tr.querySelector('a[data-dir]');
@@ -437,6 +563,7 @@
         tb.appendChild(tr);
       }
     } catch (err) {
+      if (state.selectedId !== sid || state.sftpSeq !== seq) return;
       $('sftpStatus').textContent = '失败: ' + err.message;
     }
   }
@@ -452,18 +579,22 @@
   };
   $('sftpUploadInput').onchange = async (ev) => {
     const file = ev.target.files[0];
-    if (!file || !state.selectedId) return;
-    const base = state.sftpDir.endsWith('/') ? state.sftpDir : state.sftpDir + '/';
+    const sid = state.selectedId;
+    if (!file || !sid) return;
+    const dir = state.sftpDir;
+    const base = dir.endsWith('/') ? dir : dir + '/';
     const remote = base + file.name;
     $('sftpStatus').textContent = `正在上传 ${file.name}...`;
     try {
-      await api(`/api/v1/sessions/${encodeURIComponent(state.selectedId)}/sftp/file?path=${encodeURIComponent(remote)}`, {
+      await api(`/api/v1/sessions/${encodeURIComponent(sid)}/sftp/file?path=${encodeURIComponent(remote)}`, {
         method: 'PUT',
         body: file
       });
+      if (state.selectedId !== sid) return;
       $('sftpStatus').textContent = `已上传 ${file.name}`;
-      loadSFTP(state.sftpDir);
+      if (state.sftpDir === dir) loadSFTP(dir);
     } catch (err) {
+      if (state.selectedId !== sid) return;
       $('sftpStatus').textContent = '上传失败: ' + err.message;
     } finally {
       ev.target.value = '';
@@ -475,7 +606,7 @@
       const [sr, mr] = await Promise.all([api('/api/v1/sessions'), api('/api/v1/mode')]);
       state.sessions = sr.sessions || [];
       state.mode = mr.mode || 'bridge';
-      $('modeText').textContent = state.mode;
+      updateModeBar();
       renderList();
       if (state.selectedId && !currentSession()) {
         resetToEmpty();

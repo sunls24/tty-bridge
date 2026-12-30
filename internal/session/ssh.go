@@ -1,24 +1,20 @@
 package session
 
 import (
-	"bytes"
+	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"regexp"
+	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/sunls24/tty-bridge/internal/parser"
-	"github.com/sunls24/tty-bridge/internal/ringbuf"
 )
 
 const (
@@ -26,8 +22,6 @@ const (
 	keepAliveInterval = 30 * time.Second
 	keepAliveTimeout  = 10 * time.Second
 	keepAliveMaxFails = 3
-	maxCollectBytes   = 4 << 20 // 4 MiB cap for single Exec/ReadWait capture
-	scanOverlapBytes  = 128
 )
 
 func buildSSHClientConfig(spec *parser.TargetSpec) *ssh.ClientConfig {
@@ -44,8 +38,6 @@ func buildSSHClientConfig(spec *parser.TargetSpec) *ssh.ClientConfig {
 		pw := spec.Password
 		auths = append(auths, ssh.Password(pw))
 
-		// KeyboardInteractive: allow empty-question banner rounds without consuming
-		// the one-time password attempt, and only send password once to avoid lockout.
 		var kbMu sync.Mutex
 		usedPassword := false
 		auths = append(auths, ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
@@ -97,11 +89,69 @@ func appendUnique(a, b []string) []string {
 	return out
 }
 
+// bufferedConn wraps a net.Conn with a bufio.Reader so any bytes pre-read during
+// HTTP CONNECT handshake (e.g. an immediate SSH-2.0 banner) are never lost.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func dialTCP(ctx context.Context, addr, proxyAddr, proxyToken string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	if proxyAddr == "" {
+		return dialer.DialContext(ctx, "tcp", addr)
+	}
+
+	raw, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial proxy %s: %w", proxyAddr, err)
+	}
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = raw.SetDeadline(dl)
+	} else {
+		_ = raw.SetDeadline(time.Now().Add(dialTimeout))
+	}
+
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+
+	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
+	if proxyToken != "" {
+		req += "Proxy-Authorization: Bearer " + proxyToken + "\r\n"
+	}
+	req += "\r\n"
+
+	if _, err := io.WriteString(raw, req); err != nil {
+		stop()
+		_ = raw.Close()
+		return nil, fmt.Errorf("proxy connect write: %w", err)
+	}
+
+	br := bufio.NewReader(raw)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	stop()
+	if err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("proxy connect read: %w", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = raw.Close()
+		return nil, fmt.Errorf("proxy connect %s failed: %s", addr, resp.Status)
+	}
+
+	_ = raw.SetDeadline(time.Time{})
+	return &bufferedConn{Conn: raw, r: br}, nil
+}
+
 func dialSSH(ctx context.Context, spec *parser.TargetSpec) (*ssh.Client, error) {
 	cfg := buildSSHClientConfig(spec)
 	addr := net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	rawConn, err := dialTCP(ctx, addr, spec.DialProxy, spec.ProxyToken)
 	if err != nil {
 		return nil, fmt.Errorf("tcp dial %s: %w", addr, err)
 	}
@@ -169,33 +219,11 @@ func startKeepAlive(client *ssh.Client, stop <-chan struct{}, onDead func(reason
 
 // SSHSession manages a single native Go SSH PTY session.
 type SSHSession struct {
-	id      string
-	host    string
-	port    int
-	user    string
-	started time.Time
-
+	*terminalCore
 	client *ssh.Client
 	sess   *ssh.Session
 	stdin  io.WriteCloser
-	rb     *ringbuf.Buffer
-
-	writeMu  sync.Mutex
-	resizeMu sync.Mutex
-	execMu   sync.Mutex
-
-	mu          sync.RWMutex
-	cols        int
-	rows        int
-	alive       bool
-	closedAt    *time.Time
-	closeReason string
-
-	resizeSubs map[chan [2]int]struct{}
-	stopKA     chan struct{}
-	done       chan struct{}
-	closeOnce  sync.Once
-	onClose    func(id string)
+	stopKA chan struct{}
 }
 
 func NewSSHSession(ctx context.Context, id string, spec *parser.TargetSpec, onClose func(id string)) (*SSHSession, error) {
@@ -246,23 +274,25 @@ func NewSSHSession(ctx context.Context, id string, spec *parser.TargetSpec, onCl
 		return nil, fmt.Errorf("start shell: %w", err)
 	}
 
+	core := newTerminalCore(id, parser.ProtoSSH, spec.Title, []string{CapTerminal}, spec.Host, spec.Port, spec.User, "", DefaultCols, DefaultRows, onClose)
 	s := &SSHSession{
-		id:         id,
-		host:       spec.Host,
-		port:       spec.Port,
-		user:       spec.User,
-		started:    time.Now(),
-		client:     client,
-		sess:       sshSess,
-		stdin:      stdin,
-		rb:         ringbuf.New(ringbuf.DefaultCapacity),
-		cols:       DefaultCols,
-		rows:       DefaultRows,
-		alive:      true,
-		resizeSubs: make(map[chan [2]int]struct{}),
-		stopKA:     make(chan struct{}),
-		done:       make(chan struct{}),
-		onClose:    onClose,
+		terminalCore: core,
+		client:       client,
+		sess:         sshSess,
+		stdin:        stdin,
+		stopKA:       make(chan struct{}),
+	}
+	core.writeFn = func(data []byte) (int, error) {
+		return s.stdin.Write(data)
+	}
+	core.resizeFn = func(cols, rows int) error {
+		return s.sess.WindowChange(rows, cols)
+	}
+	core.closeFn = func() {
+		close(s.stopKA)
+		_ = s.stdin.Close()
+		_ = s.sess.Close()
+		_ = s.client.Close()
 	}
 
 	var pumpWG sync.WaitGroup
@@ -272,7 +302,7 @@ func NewSSHSession(ctx context.Context, id string, spec *parser.TargetSpec, onCl
 		for {
 			n, err := r.Read(buf)
 			if n > 0 {
-				_, _ = s.rb.Write(buf[:n])
+				s.appendOutput(buf[:n])
 			}
 			if err != nil {
 				return
@@ -298,442 +328,4 @@ func NewSSHSession(ctx context.Context, id string, spec *parser.TargetSpec, onCl
 	}()
 
 	return s, nil
-}
-
-// markClosed updates offline state and closeReason BEFORE closing the ring buffer so
-// any awakened readers/WS handlers immediately observe alive=false and the exact reason.
-func (s *SSHSession) markClosed(reason string) {
-	s.closeOnce.Do(func() {
-		now := time.Now()
-		s.mu.Lock()
-		s.alive = false
-		s.closedAt = &now
-		if s.closeReason == "" {
-			s.closeReason = reason
-		}
-		for ch := range s.resizeSubs {
-			close(ch)
-			delete(s.resizeSubs, ch)
-		}
-		s.mu.Unlock()
-
-		close(s.stopKA)
-		_ = s.stdin.Close()
-		_ = s.sess.Close()
-		_ = s.client.Close()
-		s.rb.Close()
-
-		close(s.done)
-		if s.onClose != nil {
-			s.onClose(s.id)
-		}
-	})
-}
-
-func (s *SSHSession) Close(reason string) {
-	if reason == "" {
-		reason = "closed by client"
-	}
-	s.markClosed(reason)
-}
-
-func (s *SSHSession) Done() <-chan struct{} { return s.done }
-
-func (s *SSHSession) Meta() Meta {
-	base, next := s.rb.Offsets()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	st := StateAlive
-	if !s.alive {
-		st = StateClosed
-	}
-	return Meta{
-		ID:          s.id,
-		Proto:       parser.ProtoSSH,
-		Host:        s.host,
-		Port:        s.port,
-		User:        s.user,
-		State:       st,
-		StartedAt:   s.started,
-		ClosedAt:    s.closedAt,
-		CloseReason: s.closeReason,
-		Cols:        s.cols,
-		Rows:        s.rows,
-		BaseOffset:  base,
-		NextOffset:  next,
-	}
-}
-
-func (s *SSHSession) Write(data []byte) (int, int64, error) {
-	s.mu.RLock()
-	alive := s.alive
-	s.mu.RUnlock()
-	if !alive {
-		return 0, 0, errors.New("session is closed")
-	}
-	s.writeMu.Lock()
-	n, err := s.stdin.Write(data)
-	s.writeMu.Unlock()
-	_, next := s.rb.Offsets()
-	return n, next, err
-}
-
-// Resize sends WindowChange without holding s.mu across network I/O so stalled connections
-// can never deadlock Close() or block Meta() listings.
-func (s *SSHSession) Resize(cols, rows int) error {
-	if cols < 20 || cols > 500 || rows < 5 || rows > 200 {
-		return fmt.Errorf("invalid terminal size %dx%d", cols, rows)
-	}
-	s.mu.RLock()
-	alive := s.alive
-	s.mu.RUnlock()
-	if !alive {
-		return errors.New("session is closed")
-	}
-
-	s.resizeMu.Lock()
-	err := s.sess.WindowChange(rows, cols)
-	s.resizeMu.Unlock()
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	if !s.alive {
-		s.mu.Unlock()
-		return errors.New("session is closed")
-	}
-	s.cols = cols
-	s.rows = rows
-	for ch := range s.resizeSubs {
-		select {
-		case ch <- [2]int{cols, rows}:
-		default:
-		}
-	}
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *SSHSession) SubscribeResize() (chan [2]int, func()) {
-	ch := make(chan [2]int, 8)
-	s.mu.Lock()
-	if s.alive {
-		s.resizeSubs[ch] = struct{}{}
-	} else {
-		close(ch)
-	}
-	s.mu.Unlock()
-	cancel := func() {
-		s.mu.Lock()
-		if _, ok := s.resizeSubs[ch]; ok {
-			delete(s.resizeSubs, ch)
-			close(ch)
-		}
-		s.mu.Unlock()
-	}
-	return ch, cancel
-}
-
-func (s *SSHSession) Subscribe(tail int) ([]byte, int64, int64, *ringbuf.Subscription) {
-	return s.rb.Subscribe(tail)
-}
-
-func (s *SSHSession) Read(offset int64, tail int) ReadResult {
-	data, base, next, trunc := s.rb.ReadFrom(offset, tail)
-	s.mu.RLock()
-	alive := s.alive
-	s.mu.RUnlock()
-	return ReadResult{
-		Data:       data,
-		BaseOffset: base,
-		NextOffset: next,
-		Truncated:  trunc,
-		Alive:      alive,
-	}
-}
-
-// ReadWait reads output from offset/tail (or only new live chunks when fromLive is true),
-// waiting until waitFor matches or output remains quiet for waitQuiet.
-func (s *SSHSession) ReadWait(ctx context.Context, offset int64, tail int, fromLive bool, waitQuiet time.Duration, waitFor *regexp.Regexp) ReadResult {
-	if waitQuiet <= 0 && waitFor == nil {
-		return s.Read(offset, tail)
-	}
-
-	var collected []byte
-	var base, next int64
-	var truncated bool
-	var sub *ringbuf.Subscription
-
-	if fromLive {
-		base, next, sub = s.rb.SubscribeLive()
-	} else {
-		collected, base, next, truncated, sub = s.rb.SubscribeFrom(offset, tail)
-	}
-	defer sub.Close()
-
-	var scanBuf string
-	if waitFor != nil && len(collected) > 0 {
-		scanBuf = StripANSI(string(collected))
-		if waitFor.MatchString(scanBuf) {
-			return s.finishRead(collected, base, next, truncated)
-		}
-		if len(scanBuf) > scanOverlapBytes {
-			scanBuf = scanBuf[len(scanBuf)-scanOverlapBytes:]
-		}
-	}
-
-	var quietTimer *time.Timer
-	var quietCh <-chan time.Time
-	resetQuiet := func() {
-		if waitQuiet <= 0 {
-			return
-		}
-		if quietTimer == nil {
-			quietTimer = time.NewTimer(waitQuiet)
-			quietCh = quietTimer.C
-		} else {
-			if !quietTimer.Stop() {
-				select {
-				case <-quietTimer.C:
-				default:
-				}
-			}
-			quietTimer.Reset(waitQuiet)
-		}
-	}
-	if waitQuiet > 0 {
-		resetQuiet()
-		defer func() {
-			if quietTimer != nil {
-				quietTimer.Stop()
-			}
-		}()
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return s.finishRead(collected, base, next, truncated)
-		case <-quietCh:
-			return s.finishRead(collected, base, next, truncated)
-		case ev, ok := <-sub.C():
-			if !ok {
-				if sub.Dropped() {
-					truncated = true
-				}
-				return s.finishRead(collected, base, next, truncated)
-			}
-			if len(collected)+len(ev.Data) > maxCollectBytes {
-				truncated = true
-				remain := maxCollectBytes - len(collected)
-				if remain > 0 {
-					collected = append(collected, ev.Data[:remain]...)
-				}
-				return s.finishRead(collected, base, next, truncated)
-			}
-			collected = append(collected, ev.Data...)
-			next = ev.NextOffset
-			if waitFor != nil {
-				scanBuf += StripANSI(string(ev.Data))
-				if waitFor.MatchString(scanBuf) {
-					return s.finishRead(collected, base, next, truncated)
-				}
-				if len(scanBuf) > scanOverlapBytes {
-					scanBuf = scanBuf[len(scanBuf)-scanOverlapBytes:]
-				}
-			}
-			if waitQuiet > 0 {
-				resetQuiet()
-			}
-		}
-	}
-}
-
-func (s *SSHSession) finishRead(data []byte, base, next int64, trunc bool) ReadResult {
-	s.mu.RLock()
-	alive := s.alive
-	s.mu.RUnlock()
-	return ReadResult{
-		Data:       data,
-		BaseOffset: base,
-		NextOffset: next,
-		Truncated:  trunc,
-		Alive:      alive,
-	}
-}
-
-// Exec runs a command on a ready POSIX shell using start & end split-literal sentinels so
-// real PTY eager echo never leaks sentinel lines into captured output, scanning incrementally in O(N).
-func (s *SSHSession) Exec(ctx context.Context, command string, timeout time.Duration) (ExecResult, error) {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
-
-	s.mu.RLock()
-	alive := s.alive
-	s.mu.RUnlock()
-	if !alive {
-		return ExecResult{}, errors.New("session is closed")
-	}
-
-	start := time.Now()
-	nonceBytes := make([]byte, 3)
-	_, _ = rand.Read(nonceBytes)
-	nonce := hex.EncodeToString(nonceBytes) // 6 hex chars
-	p1, p2 := nonce[:3], nonce[3:]
-
-	// Subscribe live (zero history copy) atomically before writing.
-	_, lastOffset, sub := s.rb.SubscribeLive()
-	defer func() { sub.Close() }()
-
-	// Single compound POSIX block ensures interactive shells read the entire block
-	// before executing anything (zero mid-execution prompts/echoes), while split quotes
-	// prevent PTY echo from matching rendered markers.
-	trimmed := strings.TrimRight(command, "\r\n")
-	trimmedTail := strings.TrimRight(trimmed, " \t")
-	var cmdLine string
-	if strings.ContainsAny(trimmed, "\n#") || strings.HasSuffix(trimmedTail, ";") || strings.HasSuffix(trimmedTail, "&") {
-		cmdLine = fmt.Sprintf("{ echo __B%s\"\"%s__;\n%s\necho __E%s\"\"%s:$?__; }\n", p1, p2, trimmed, p1, p2)
-	} else {
-		cmdLine = fmt.Sprintf("{ echo __B%s\"\"%s__; %s; echo __E%s\"\"%s:$?__; }\n", p1, p2, trimmed, p1, p2)
-	}
-	if _, _, err := s.Write([]byte(cmdLine)); err != nil {
-		return ExecResult{}, err
-	}
-
-	beginRe := regexp.MustCompile(`(?m)^__B` + nonce + `__\n`)
-	endRe := regexp.MustCompile(`__E` + nonce + `:(-?\d+)__(?:\n|$)`)
-
-	execCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var cleanBuf bytes.Buffer
-	ansiCarry := ""
-	beginDone := false
-	scanFrom := 0
-
-	appendClean := func(chunk []byte) (done bool, rc int) {
-		// Combine any trailing incomplete ESC sequence from previous chunk.
-		sChunk := ansiCarry + string(chunk)
-		ansiCarry = ""
-		if idx := strings.LastIndexByte(sChunk, '\x1b'); idx != -1 && len(sChunk)-idx < 32 {
-			// Hold short trailing escape fragment until next chunk.
-			if !ansiPattern.MatchString(sChunk[idx:]) {
-				ansiCarry = sChunk[idx:]
-				sChunk = sChunk[:idx]
-			}
-		}
-		stripped := normalizeOutput(StripANSI(sChunk))
-		if stripped == "" {
-			return false, 0
-		}
-
-		if cleanBuf.Len()+len(stripped) > maxCollectBytes {
-			// Retain tail within cap so end sentinel is still detected cleanly.
-			keep := maxCollectBytes / 2
-			cur := cleanBuf.Bytes()
-			if len(cur) > keep {
-				tailCopy := append([]byte(nil), cur[len(cur)-keep:]...)
-				cleanBuf.Reset()
-				cleanBuf.Write(tailCopy)
-				scanFrom = 0
-			}
-		}
-		prevLen := cleanBuf.Len()
-		cleanBuf.WriteString(stripped)
-
-		if !beginDone {
-			startIdx := prevLen - scanOverlapBytes
-			if startIdx < 0 {
-				startIdx = 0
-			}
-			view := cleanBuf.Bytes()[startIdx:]
-			if loc := beginRe.FindIndex(view); loc != nil {
-				afterBegin := startIdx + loc[1]
-				rest := append([]byte(nil), cleanBuf.Bytes()[afterBegin:]...)
-				cleanBuf.Reset()
-				cleanBuf.Write(rest)
-				beginDone = true
-				scanFrom = 0
-			}
-		}
-
-		if beginDone {
-			startIdx := scanFrom - scanOverlapBytes
-			if startIdx < 0 {
-				startIdx = 0
-			}
-			view := cleanBuf.Bytes()[startIdx:]
-			if loc := endRe.FindSubmatchIndex(view); loc != nil {
-				rcStr := string(view[loc[2]:loc[3]])
-				code, _ := strconv.Atoi(rcStr)
-				endAbs := startIdx + loc[0]
-				cleanBuf.Truncate(endAbs)
-				return true, code
-			}
-			scanFrom = cleanBuf.Len()
-		}
-		return false, 0
-	}
-
-	for {
-		select {
-		case <-execCtx.Done():
-			return ExecResult{
-				Output:     strings.Trim(cleanBuf.String(), "\n"),
-				ExitCode:   -1,
-				TimedOut:   true,
-				Dirty:      true,
-				DurationMs: time.Since(start).Milliseconds(),
-			}, nil
-		case ev, ok := <-sub.C():
-			if !ok {
-				if sub.Dropped() {
-					// Slow-consumer drop on a live session: seamlessly resubscribe from lastOffset.
-					sub.Close()
-					catchup, _, nextOff, _, newSub := s.rb.SubscribeFrom(lastOffset, 0)
-					sub = newSub
-					lastOffset = nextOff
-					if len(catchup) > 0 {
-						if done, code := appendClean(catchup); done {
-							return ExecResult{
-								Output:     strings.Trim(cleanBuf.String(), "\n"),
-								ExitCode:   code,
-								TimedOut:   false,
-								Dirty:      false,
-								DurationMs: time.Since(start).Milliseconds(),
-							}, nil
-						}
-					}
-					continue
-				}
-				return ExecResult{
-					Output:     strings.Trim(cleanBuf.String(), "\n"),
-					ExitCode:   -1,
-					TimedOut:   false,
-					Dirty:      true,
-					DurationMs: time.Since(start).Milliseconds(),
-				}, nil
-			}
-			lastOffset = ev.NextOffset
-			if done, code := appendClean(ev.Data); done {
-				return ExecResult{
-					Output:     strings.Trim(cleanBuf.String(), "\n"),
-					ExitCode:   code,
-					TimedOut:   false,
-					Dirty:      false,
-					DurationMs: time.Since(start).Milliseconds(),
-				}, nil
-			}
-		}
-	}
-}
-
-func normalizeOutput(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return s
 }

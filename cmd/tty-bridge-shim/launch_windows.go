@@ -104,18 +104,9 @@ type winMsg struct {
 	lPrivate uint32
 }
 
-func triggerScheduledTask(taskName string) error {
-	cmd := exec.Command("schtasks.exe", "/Run", "/TN", taskName)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindow,
-	}
-	return cmd.Run()
-}
-
-func launchDetachedHub(hubExe string) error {
+func launchDetached(exe string, args ...string) error {
 	start := func(flags uint32) error {
-		cmd := exec.Command(hubExe, "hub")
+		cmd := exec.Command(exe, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
 			CreationFlags: flags,

@@ -1,11 +1,128 @@
 package hub
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+// Serve binds 127.0.0.1:<defaultPort> immediately and periodically attaches any extra
+// private CIDRs/IPs as host interfaces appear (e.g. Parallels bridge100).
+// Never sets ReadTimeout/WriteTimeout so long-lived WebSocket connections stay open.
+func (s *Server) Serve(ctx context.Context, specs []string, defaultPort int) error {
+	primaryAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(defaultPort))
+	primaryLn, err := net.Listen("tcp", primaryAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", primaryAddr, err)
+	}
+
+	httpSrv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var mu sync.Mutex
+	bound := map[string]net.Listener{primaryAddr: primaryLn}
+
+	bindExtra := func() {
+		if len(specs) == 0 {
+			return
+		}
+		addrs, hosts, err := ResolveListenAddrs(specs, defaultPort)
+		if err != nil {
+			return
+		}
+		s.addAllowedHosts(hosts)
+		for _, addr := range addrs {
+			if addr == primaryAddr {
+				continue
+			}
+			mu.Lock()
+			_, exists := bound[addr]
+			mu.Unlock()
+			if exists {
+				continue
+			}
+			ln, lerr := net.Listen("tcp", addr)
+			if lerr != nil {
+				continue
+			}
+			mu.Lock()
+			bound[addr] = ln
+			mu.Unlock()
+			go func(a string, l net.Listener) {
+				defer func() {
+					mu.Lock()
+					delete(bound, a)
+					mu.Unlock()
+				}()
+				_ = httpSrv.Serve(l)
+			}(addr, ln)
+		}
+	}
+
+	bindExtra()
+
+	primaryErrCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.Serve(primaryLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			primaryErrCh <- err
+		}
+	}()
+
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	scanDone := make(chan struct{})
+	if len(specs) > 0 {
+		go func() {
+			defer close(scanDone)
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-scanCtx.Done():
+					return
+				case <-ticker.C:
+					bindExtra()
+				}
+			}
+		}()
+	} else {
+		close(scanDone)
+	}
+
+	shutdown := func(graceful bool) {
+		cancelScan()
+		<-scanDone
+		s.Close()
+		if graceful {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(shutCtx)
+		} else {
+			_ = httpSrv.Close()
+		}
+		mu.Lock()
+		for _, ln := range bound {
+			_ = ln.Close()
+		}
+		mu.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		shutdown(true)
+		return nil
+	case err := <-primaryErrCh:
+		shutdown(false)
+		return err
+	}
+}
 
 // ResolveListenAddrs expands --listen specs (each ip:port or cidr:port) into concrete
 // bind addresses, always including 127.0.0.1:<defaultPort>, and rejects 0.0.0.0 / :: / public IPs.
@@ -62,9 +179,6 @@ func ResolveListenAddrs(specs []string, defaultPort int) ([]string, map[string]s
 			matched, err := matchingLocalIPs(ipNet)
 			if err != nil {
 				return nil, nil, err
-			}
-			if len(matched) == 0 {
-				return nil, nil, fmt.Errorf("no local interface IP matches CIDR %s", cidrPart)
 			}
 			for _, ip := range matched {
 				if err := addAddr(ip, port); err != nil {

@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	DefaultPort     = 17654
-	DefaultTaskName = "TTYBridgeHub"
-	ModeBridge      = "bridge"
-	ModePassthrough = "passthrough"
+	DefaultPort      = 17654
+	DefaultProxyPort = 17655
+	ModeBridge       = "bridge"
+	ModePassthrough  = "passthrough"
 )
 
 type Config struct {
@@ -32,12 +32,9 @@ type HubConfig struct {
 }
 
 type ShimConfig struct {
-	Mode           string `json:"mode"`
-	HoldUntilClose bool   `json:"hold_until_close,omitempty"`
-	PuttyPath      string `json:"putty_path,omitempty"`
-	WinSCPPath     string `json:"winscp_path,omitempty"`
-	HubExePath     string `json:"hub_exe_path,omitempty"`
-	TaskName       string `json:"task_name,omitempty"`
+	Mode       string `json:"mode"`
+	PuttyPath  string `json:"putty_path,omitempty"`
+	WinSCPPath string `json:"winscp_path,omitempty"`
 }
 
 type ClientConfig struct {
@@ -78,8 +75,7 @@ func Default() *Config {
 			Port: DefaultPort,
 		},
 		Shim: ShimConfig{
-			Mode:     ModeBridge,
-			TaskName: DefaultTaskName,
+			Mode: ModeBridge,
 		},
 	}
 	if runtime.GOOS == "windows" {
@@ -204,9 +200,6 @@ func (c *Config) normalize() {
 	}
 	if c.Shim.Mode != ModeBridge && c.Shim.Mode != ModePassthrough {
 		c.Shim.Mode = ModeBridge
-	}
-	if c.Shim.TaskName == "" {
-		c.Shim.TaskName = DefaultTaskName
 	}
 }
 

@@ -8,12 +8,8 @@ import (
 	"os/exec"
 )
 
-func triggerScheduledTask(_ string) error {
-	return os.ErrNotExist
-}
-
-func launchDetachedHub(hubExe string) error {
-	cmd := exec.Command(hubExe, "hub")
+func launchDetached(exe string, args ...string) error {
+	cmd := exec.Command(exe, args...)
 	return cmd.Start()
 }
 

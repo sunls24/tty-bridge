@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,9 +16,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/pkg/sftp"
@@ -44,6 +48,11 @@ func TestResolveListenAddrsRejectsUnsafe(t *testing.T) {
 	}
 	if _, ok := hosts["localhost:17654"]; !ok {
 		t.Fatalf("expected localhost in host allowlist: %v", hosts)
+	}
+	// Unmatched private CIDR must not fail startup (e.g. Parallels VM stopped at boot).
+	addrs2, _, err := hub.ResolveListenAddrs([]string{"10.255.254.0/24:17654"}, 17654)
+	if err != nil || len(addrs2) != 1 || addrs2[0] != "127.0.0.1:17654" {
+		t.Fatalf("expected unmatched CIDR to fall back cleanly to loopback, got addrs=%v err=%v", addrs2, err)
 	}
 }
 
@@ -87,6 +96,19 @@ func TestEndToEndHubAuthSSHSFTPAndWS(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// 2b. Bearer auth allows chrome-extension Origin; Cookie auth rejects cross-origin.
+	extReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/mode", nil)
+	extReq.Header.Set("Authorization", "Bearer "+cfg.Hub.Token)
+	extReq.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	extResp, err := http.DefaultClient.Do(extReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extResp.Body.Close()
+	if extResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected Bearer auth with extension Origin to succeed, got %d", extResp.StatusCode)
 	}
 
 	// 3. Mode toggle preserves concurrent disk config edits
@@ -268,6 +290,272 @@ func TestEndToEndHubAuthSSHSFTPAndWS(t *testing.T) {
 	if !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("SFTP download content mismatch len=%d", len(gotBytes))
 	}
+
+	// 7. Cookie auth rejects cross-origin request.
+	badCookieReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/sessions", nil)
+	badCookieReq.AddCookie(sessionCookie)
+	badCookieReq.Header.Set("Origin", "https://evil.example.com")
+	badCookieResp, err := http.DefaultClient.Do(badCookieReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCookieResp.Body.Close()
+	if badCookieResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin cookie request, got %d", badCookieResp.StatusCode)
+	}
+}
+
+func TestGuacSessionEndToEnd(t *testing.T) {
+	guacSrv := startFakeGuacServer(t)
+	defer guacSrv.Close()
+
+	t.Setenv("TTY_BRIDGE_HOME", t.TempDir())
+	cfg, err := config.LoadOrInitHub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(nil)
+	hostPort := ts.Listener.Addr().String()
+	srv := hub.NewServer(cfg, map[string]struct{}{hostPort: {}})
+	defer srv.Close()
+	ts.Config.Handler = srv.Handler()
+	ts.Start()
+	defer ts.Close()
+
+	client := cli.NewClient(ts.URL, cfg.Hub.Token)
+	ctx := context.Background()
+
+	spaURL := guacSrv.URL + "/guacamole/#/client?title=SSH-192.168.1.8-01&userid=1&token=test-tok&type=html5"
+	meta, err := client.CreateSession(ctx, &parser.TargetSpec{
+		Proto:  parser.ProtoGuac,
+		URL:    spaURL,
+		Cookie: "BHWSID=testcookie",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession guac: %v", err)
+	}
+	if meta.ID != "guac-1" || meta.Title != "SSH-192.168.1.8-01" || !meta.HasCapability("terminal") || !meta.HasCapability("file") {
+		t.Fatalf("unexpected guac meta: %+v", meta)
+	}
+
+	// Exec over STDIN/STDOUT pipe.
+	execRes, err := client.Exec(ctx, meta.ID, "echo hello-guac", 5*time.Second)
+	if err != nil || execRes.TimedOut || execRes.ExitCode != 0 || execRes.Output != "hello-guac" {
+		t.Fatalf("unexpected guac exec result: %+v err=%v", execRes, err)
+	}
+
+	// Filesystem list (unknown size = -1 for files).
+	dir, entries, err := client.SFTPList(ctx, meta.ID, "/")
+	if err != nil || dir != "/" || len(entries) != 2 {
+		t.Fatalf("unexpected guac list: dir=%q entries=%+v err=%v", dir, entries, err)
+	}
+
+	// Chunked download of unknown-size file must not be truncated to 0 bytes.
+	var dlBuf bytes.Buffer
+	n, err := client.SFTPDownload(ctx, meta.ID, "/hello.txt", &dlBuf)
+	if err != nil || n != int64(len("guac-file-content\n")) || dlBuf.String() != "guac-file-content\n" {
+		t.Fatalf("unexpected guac download: n=%d body=%q err=%v", n, dlBuf.String(), err)
+	}
+
+	// Downloading a directory returns 400.
+	dirReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/sessions/"+meta.ID+"/sftp/file?path="+url.QueryEscape("/sub"), nil)
+	dirReq.Header.Set("Authorization", "Bearer "+cfg.Hub.Token)
+	dirResp, err := http.DefaultClient.Do(dirReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirResp.Body.Close()
+	if dirResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 downloading guac dir, got %d", dirResp.StatusCode)
+	}
+
+	// Upload via filesystem put.
+	upData := []byte("uploaded-via-guac")
+	written, err := client.SFTPUpload(ctx, meta.ID, "/uploaded.txt", bytes.NewReader(upData), int64(len(upData)))
+	if err != nil || written != int64(len(upData)) {
+		t.Fatalf("guac upload failed: written=%d err=%v", written, err)
+	}
+
+	if err := client.CloseSession(ctx, meta.ID); err != nil {
+		t.Fatalf("CloseSession guac: %v", err)
+	}
+}
+
+func guacEncode(elems ...string) []byte {
+	var b bytes.Buffer
+	for i, e := range elems {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(utf8.RuneCountInString(e)))
+		b.WriteByte('.')
+		b.WriteString(e)
+	}
+	b.WriteByte(';')
+	return b.Bytes()
+}
+
+func startFakeGuacServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	up := websocket.Upgrader{
+		Subprotocols: []string{"guacamole"},
+		CheckOrigin:  func(*http.Request) bool { return true },
+	}
+	files := map[string][]byte{
+		"/hello.txt": []byte("guac-file-content\n"),
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/guacamole/websocket-tunnel" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("mode") != "client" {
+			http.Error(w, "missing mode=client", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Cookie") != "BHWSID=testcookie" {
+			http.Error(w, "missing cookie", http.StatusUnauthorized)
+			return
+		}
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_ = conn.WriteMessage(websocket.TextMessage, guacEncode("filesystem", "0", "/"))
+		_ = conn.WriteMessage(websocket.TextMessage, guacEncode("sync", "1000"))
+
+		stdinStreams := map[string]*bytes.Buffer{}
+		putStreams := map[string]string{}
+		stdoutOpen := false
+		nextStream := 10
+
+		sendStdout := func(s string) {
+			b64 := base64.StdEncoding.EncodeToString([]byte(s))
+			_ = conn.WriteMessage(websocket.TextMessage, guacEncode("blob", "1", b64))
+		}
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			for _, inst := range parseGuacTest(string(raw)) {
+				if len(inst) == 0 {
+					continue
+				}
+				switch inst[0] {
+				case "pipe":
+					if len(inst) >= 4 && inst[3] == "STDIN" {
+						snum, nerr := strconv.Atoi(inst[1])
+						if nerr != nil || snum < 0 || snum >= 64 {
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("ack", inst[1], "Invalid stream index", "519"))
+							continue
+						}
+						stdinStreams[inst[1]] = &bytes.Buffer{}
+						_ = conn.WriteMessage(websocket.TextMessage, guacEncode("ack", inst[1], "OK", "0"))
+					}
+				case "put":
+					if len(inst) >= 5 {
+						snum, nerr := strconv.Atoi(inst[2])
+						if nerr != nil || snum < 0 || snum >= 64 {
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("ack", inst[2], "Invalid stream index", "519"))
+							continue
+						}
+						putStreams[inst[2]] = inst[4]
+						_ = conn.WriteMessage(websocket.TextMessage, guacEncode("ack", inst[2], "OK", "0"))
+					}
+				case "blob":
+					if len(inst) >= 3 {
+						b, _ := base64.StdEncoding.DecodeString(inst[2])
+						if buf, ok := stdinStreams[inst[1]]; ok {
+							buf.Write(b)
+						} else if _, ok := putStreams[inst[1]]; ok {
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("ack", inst[1], "OK", "0"))
+						}
+					}
+				case "end":
+					if len(inst) >= 2 {
+						if buf, ok := stdinStreams[inst[1]]; ok {
+							line := buf.String()
+							delete(stdinStreams, inst[1])
+							if strings.Contains(line, "482202;2;STDOUT") && !stdoutOpen {
+								stdoutOpen = true
+								_ = conn.WriteMessage(websocket.TextMessage, guacEncode("pipe", "1", "text/plain", "STDOUT"))
+								continue
+							}
+							if stdoutOpen {
+								trimmed := strings.TrimSpace(line)
+								trimmed = strings.TrimPrefix(trimmed, "{")
+								trimmed = strings.TrimSuffix(trimmed, "}")
+								for _, stmt := range strings.Split(trimmed, ";") {
+									cmd := strings.TrimSpace(stmt)
+									switch {
+									case strings.HasPrefix(cmd, "echo __B"):
+										rendered := strings.ReplaceAll(strings.TrimPrefix(cmd, "echo "), `""`, "")
+										sendStdout(rendered + "\r\n")
+									case strings.HasPrefix(cmd, "echo __E"):
+										rendered := strings.ReplaceAll(strings.TrimPrefix(cmd, "echo "), `""`, "")
+										rendered = strings.ReplaceAll(rendered, "$?", "0")
+										sendStdout(rendered + "\r\n")
+									case strings.HasPrefix(cmd, "echo "):
+										sendStdout(strings.TrimPrefix(cmd, "echo ") + "\r\n")
+									}
+								}
+							}
+						}
+						delete(putStreams, inst[1])
+					}
+				case "get":
+					if len(inst) >= 3 {
+						p := inst[2]
+						nextStream++
+						sidx := strconv.Itoa(nextStream)
+						if p == "/" || p == "/sub" {
+							idxMap := map[string]string{
+								"/sub":       "application/vnd.glyptodon.guacamole.stream-index+json",
+								"/hello.txt": "application/octet-stream",
+							}
+							data, _ := json.Marshal(idxMap)
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("body", "0", sidx, "application/vnd.glyptodon.guacamole.stream-index+json", p))
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("blob", sidx, base64.StdEncoding.EncodeToString(data)))
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("end", sidx))
+						} else if content, ok := files[p]; ok {
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("body", "0", sidx, "application/octet-stream", p))
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("blob", sidx, base64.StdEncoding.EncodeToString(content)))
+							_ = conn.WriteMessage(websocket.TextMessage, guacEncode("end", sidx))
+						}
+					}
+				}
+			}
+		}
+	}))
+}
+
+func parseGuacTest(s string) [][]string {
+	var out [][]string
+	var cur []string
+	for len(s) > 0 {
+		dot := strings.IndexByte(s, '.')
+		if dot == -1 {
+			break
+		}
+		n, _ := strconv.Atoi(s[:dot])
+		pos := dot + 1
+		for i := 0; i < n && pos < len(s); i++ {
+			_, sz := utf8.DecodeRuneInString(s[pos:])
+			pos += sz
+		}
+		cur = append(cur, s[dot+1:pos])
+		sep := s[pos]
+		s = s[pos+1:]
+		if sep == ';' {
+			out = append(out, cur)
+			cur = nil
+		}
+	}
+	return out
 }
 
 func startTestSSHServer(t *testing.T, wantUser, wantPass, sftpRoot string) (string, func()) {

@@ -11,18 +11,13 @@ import (
 
 const maxClosedRetained = 20
 
-type Entry interface {
-	Meta() Meta
-	Close(reason string)
-	Done() <-chan struct{}
-}
-
-// Manager coordinates multiple concurrent SSH and SFTP sessions.
+// Manager coordinates multiple concurrent sessions across all registered backends.
 type Manager struct {
 	mu       sync.RWMutex
 	sessions map[string]Entry
 	sshSeq   int
 	sftpSeq  int
+	guacSeq  int
 }
 
 func NewManager() *Manager {
@@ -32,7 +27,7 @@ func NewManager() *Manager {
 }
 
 func (m *Manager) Create(ctx context.Context, spec *parser.TargetSpec) (Meta, error) {
-	if spec == nil || spec.Host == "" {
+	if spec == nil {
 		return Meta{}, fmt.Errorf("invalid target spec")
 	}
 
@@ -45,6 +40,9 @@ func (m *Manager) Create(ctx context.Context, spec *parser.TargetSpec) (Meta, er
 	case parser.ProtoSSH:
 		m.sshSeq++
 		id = fmt.Sprintf("ssh-%d", m.sshSeq)
+	case parser.ProtoGuac:
+		m.guacSeq++
+		id = fmt.Sprintf("guac-%d", m.guacSeq)
 	default:
 		m.mu.Unlock()
 		return Meta{}, fmt.Errorf("unsupported proto %q", spec.Proto)
@@ -62,6 +60,8 @@ func (m *Manager) Create(ctx context.Context, spec *parser.TargetSpec) (Meta, er
 		entry, err = NewSSHSession(ctx, id, spec, onClose)
 	case parser.ProtoSFTP:
 		entry, err = NewSFTPSession(ctx, id, spec, onClose)
+	case parser.ProtoGuac:
+		entry, err = NewGuacSession(ctx, id, spec, onClose)
 	}
 	if err != nil {
 		return Meta{}, err
@@ -98,26 +98,26 @@ func (m *Manager) Get(id string) (Entry, bool) {
 	return e, ok
 }
 
-func (m *Manager) GetSSH(id string) (*SSHSession, error) {
+func (m *Manager) GetTerminal(id string) (TerminalSession, error) {
 	e, ok := m.Get(id)
 	if !ok {
 		return nil, fmt.Errorf("session %q not found", id)
 	}
-	s, ok := e.(*SSHSession)
+	s, ok := e.(TerminalSession)
 	if !ok {
-		return nil, fmt.Errorf("session %q is not an SSH session", id)
+		return nil, fmt.Errorf("session %q does not support terminal operations", id)
 	}
 	return s, nil
 }
 
-func (m *Manager) GetSFTP(id string) (*SFTPSession, error) {
+func (m *Manager) GetFile(id string) (FileSession, error) {
 	e, ok := m.Get(id)
 	if !ok {
 		return nil, fmt.Errorf("session %q not found", id)
 	}
-	s, ok := e.(*SFTPSession)
+	s, ok := e.(FileSession)
 	if !ok {
-		return nil, fmt.Errorf("session %q is not an SFTP session", id)
+		return nil, fmt.Errorf("session %q does not support file operations", id)
 	}
 	return s, nil
 }
@@ -136,17 +136,22 @@ func (m *Manager) Close(id string) error {
 	return nil
 }
 
-func (m *Manager) CloseAll() {
-	m.mu.RLock()
+func (m *Manager) CloseAll(reason string) int {
+	if reason == "" {
+		reason = "closed"
+	}
+	m.mu.Lock()
 	all := make([]Entry, 0, len(m.sessions))
 	for _, e := range m.sessions {
 		all = append(all, e)
 	}
-	m.mu.RUnlock()
+	clear(m.sessions)
+	m.mu.Unlock()
 
 	for _, e := range all {
-		e.Close("hub shutting down")
+		e.Close(reason)
 	}
+	return len(all)
 }
 
 func (m *Manager) pruneClosed() {

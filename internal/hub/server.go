@@ -8,8 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -38,11 +38,12 @@ const (
 )
 
 type Server struct {
-	cfg          *config.Config
-	cfgMu        sync.Mutex
-	manager      *session.Manager
-	token        string
-	allowedHosts map[string]struct{}
+	cfg            *config.Config
+	cfgMu          sync.Mutex
+	manager        *session.Manager
+	token          string
+	allowedHostsMu sync.RWMutex
+	allowedHosts   map[string]struct{}
 
 	authMu     sync.Mutex
 	tickets    map[string]time.Time
@@ -54,11 +55,15 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, allowedHosts map[string]struct{}) *Server {
+	hostsCopy := make(map[string]struct{}, len(allowedHosts))
+	for k := range allowedHosts {
+		hostsCopy[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	}
 	s := &Server{
 		cfg:          cfg,
 		manager:      session.NewManager(),
 		token:        cfg.Hub.Token,
-		allowedHosts: allowedHosts,
+		allowedHosts: hostsCopy,
 		tickets:      make(map[string]time.Time),
 		webCookies:   make(map[string]time.Time),
 		webHandler:   web.Handler(),
@@ -67,7 +72,7 @@ func NewServer(cfg *config.Config, allowedHosts map[string]struct{}) *Server {
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  4096,
 		WriteBufferSize: 16384,
-		CheckOrigin:     s.checkOrigin,
+		CheckOrigin:     s.checkWSOrigin,
 	}
 	s.routes()
 	return s
@@ -86,7 +91,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Close() {
-	s.manager.CloseAll()
+	s.manager.CloseAll("hub shutting down")
 }
 
 func (s *Server) routes() {
@@ -103,7 +108,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleWebRoot)
 }
 
+func (s *Server) addAllowedHosts(hosts map[string]struct{}) {
+	s.allowedHostsMu.Lock()
+	for k := range hosts {
+		s.allowedHosts[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	}
+	s.allowedHostsMu.Unlock()
+}
+
 func (s *Server) isAllowedHost(host string) bool {
+	s.allowedHostsMu.RLock()
+	defer s.allowedHostsMu.RUnlock()
 	if len(s.allowedHosts) == 0 {
 		return true
 	}
@@ -121,6 +136,13 @@ func (s *Server) checkOrigin(r *http.Request) bool {
 		return false
 	}
 	return strings.EqualFold(u.Host, r.Host) && s.isAllowedHost(u.Host)
+}
+
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	if s.isBearerValid(r) {
+		return true
+	}
+	return s.checkOrigin(r)
 }
 
 func (s *Server) isBearerValid(r *http.Request) bool {
@@ -165,11 +187,15 @@ func (s *Server) requireBearerOnly(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.isBearerValid(r) {
+			next(w, r)
+			return
+		}
 		if !s.checkOrigin(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
-		if !s.isBearerValid(r) && !s.isCookieValid(r) {
+		if !s.isCookieValid(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -182,7 +208,7 @@ func (s *Server) handleWebRoot(w http.ResponseWriter, r *http.Request) {
 		if !s.isCookieValid(r) && !s.isBearerValid(r) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui;background:#0d1117;color:#c9d1d9;padding:40px"><h3>tty-bridge 未认证</h3><p>请在终端执行 <code>tty-bridge web</code> 自动打开已认证会话。</p></body></html>`))
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:40px"><h3>tty-bridge 未认证</h3><p>请在终端执行 <code>ttyb web</code> 打开控制台</p></body></html>`))
 			return
 		}
 	}
@@ -320,26 +346,50 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if spec.Host == "" {
-			http.Error(w, "host is required", http.StatusBadRequest)
-			return
-		}
-		if spec.Port == 0 {
-			spec.Port = 22
-		}
 		if spec.Proto == "" {
 			spec.Proto = parser.ProtoSSH
+		}
+		switch spec.Proto {
+		case parser.ProtoGuac:
+			if strings.TrimSpace(spec.URL) == "" {
+				http.Error(w, "url is required for guac session", http.StatusBadRequest)
+				return
+			}
+		default:
+			if spec.Host == "" {
+				http.Error(w, "host is required", http.StatusBadRequest)
+				return
+			}
+			if spec.Port == 0 {
+				spec.Port = 22
+			}
+		}
+
+		if spec.UseProxy {
+			remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil || remoteHost == "" {
+				http.Error(w, "cannot determine proxy peer address", http.StatusBadRequest)
+				return
+			}
+			spec.DialProxy = net.JoinHostPort(remoteHost, strconv.Itoa(config.DefaultProxyPort))
+			spec.ProxyToken = s.token
 		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
 		meta, err := s.manager.Create(ctx, &spec)
 		spec.Password = ""
+		spec.Cookie = ""
+		spec.ProxyToken = ""
 		if err != nil {
+			log.Printf("create session proto=%s host=%s failed: %v", spec.Proto, spec.Host, err)
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusCreated, meta)
+	case http.MethodDelete:
+		n := s.manager.CloseAll("closed by user")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "closed": n})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -378,25 +428,12 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 
-	case "wait":
-		e, ok := s.manager.Get(id)
-		if !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		select {
-		case <-e.Done():
-			writeJSON(w, http.StatusOK, e.Meta())
-		case <-r.Context().Done():
-			return
-		}
-
 	case "send":
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sshSess, err := s.manager.GetSSH(id)
+		sshSess, err := s.manager.GetTerminal(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -418,7 +455,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sshSess, err := s.manager.GetSSH(id)
+		sshSess, err := s.manager.GetTerminal(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -468,7 +505,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sshSess, err := s.manager.GetSSH(id)
+		sshSess, err := s.manager.GetTerminal(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -496,36 +533,12 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, res)
 
-	case "resize":
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		sshSess, err := s.manager.GetSSH(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		var req struct {
-			Cols int `json:"cols"`
-			Rows int `json:"rows"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		if err := sshSess.Resize(req.Cols, req.Rows); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cols": req.Cols, "rows": req.Rows})
-
 	case "sftp/ls":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sftpSess, err := s.manager.GetSFTP(id)
+		sftpSess, err := s.manager.GetFile(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -538,7 +551,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"path": dir, "entries": entries})
 
 	case "sftp/file":
-		sftpSess, err := s.manager.GetSFTP(id)
+		sftpSess, err := s.manager.GetFile(id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -557,7 +570,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"path": remotePath, "written": n})
 		case http.MethodGet:
-			f, info, err := sftpSess.OpenRead(remotePath)
+			rc, info, err := sftpSess.OpenRead(r.Context(), remotePath)
 			if err != nil {
 				if errors.Is(err, session.ErrIsDirectory) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
@@ -567,11 +580,13 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+			if info.Size >= 0 {
+				w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+			}
 			if cd := mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(remotePath)}); cd != "" {
 				w.Header().Set("Content-Disposition", cd)
 			}
-			if _, err := session.StreamFile(r.Context(), f, w); err != nil && r.Context().Err() == nil {
+			if _, err := session.StreamReadCloser(r.Context(), rc, w); err != nil && r.Context().Err() == nil {
 				// Abort the HTTP stream so the client detects a truncated transfer instead of 200 OK.
 				panic(http.ErrAbortHandler)
 			}
@@ -593,7 +608,7 @@ type wsOutMsg struct {
 func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/ws/sessions/")
 	id = strings.Trim(id, "/")
-	sshSess, err := s.manager.GetSSH(id)
+	sshSess, err := s.manager.GetTerminal(id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -742,74 +757,23 @@ func (s *Server) handleSessionWS(w http.ResponseWriter, r *http.Request) {
 			_, _, _ = sshSess.Write(payload)
 		case websocket.TextMessage:
 			var ctrl struct {
-				Type    string `json:"type"`
-				Data    string `json:"data"`
-				DataB64 string `json:"data_b64"`
-				Cols    int    `json:"cols"`
-				Rows    int    `json:"rows"`
+				Type string `json:"type"`
+				Data string `json:"data"`
+				Cols int    `json:"cols"`
+				Rows int    `json:"rows"`
 			}
 			if json.Unmarshal(payload, &ctrl) != nil {
 				continue
 			}
 			switch ctrl.Type {
 			case "input":
-				if ctrl.DataB64 != "" {
-					if raw, err := base64.StdEncoding.DecodeString(ctrl.DataB64); err == nil {
-						_, _, _ = sshSess.Write(raw)
-					}
-				} else if ctrl.Data != "" {
+				if ctrl.Data != "" {
 					_, _, _ = sshSess.Write([]byte(ctrl.Data))
 				}
 			case "resize":
 				_ = sshSess.Resize(ctrl.Cols, ctrl.Rows)
 			}
 		}
-	}
-}
-
-// ServeListeners starts HTTP serving on every resolved listen address until ctx is cancelled.
-func (s *Server) ServeListeners(ctx context.Context, addrs []string) error {
-	if len(addrs) == 0 {
-		return errors.New("no listen addresses configured")
-	}
-	listeners := make([]net.Listener, 0, len(addrs))
-	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			for _, prev := range listeners {
-				_ = prev.Close()
-			}
-			return fmt.Errorf("listen %s: %w", addr, err)
-		}
-		listeners = append(listeners, ln)
-	}
-
-	httpSrv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	errCh := make(chan error, len(listeners))
-	for _, ln := range listeners {
-		go func(l net.Listener) {
-			if err := httpSrv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
-		}(ln)
-	}
-
-	select {
-	case <-ctx.Done():
-		// Close all sessions first so long-polling /wait, /read, /exec, and WS handlers wake up immediately.
-		s.Close()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-		return nil
-	case err := <-errCh:
-		s.Close()
-		_ = httpSrv.Close()
-		return err
 	}
 }
 

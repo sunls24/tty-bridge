@@ -19,12 +19,10 @@ install:
 
 build-win-arm64:
 	mkdir -p $(DIST)
-	GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST)/tty-bridge-windows-arm64.exe ./cmd/tty-bridge
 	GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST)/tty-bridge-shim-windows-arm64.exe ./cmd/tty-bridge-shim
 
 build-win-amd64:
 	mkdir -p $(DIST)
-	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(DIST)/tty-bridge-windows-amd64.exe ./cmd/tty-bridge
 	GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST)/tty-bridge-shim-windows-amd64.exe ./cmd/tty-bridge-shim
 
 clean:

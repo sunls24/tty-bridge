@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,9 +20,15 @@ import (
 
 const passthroughEnv = "TTY_BRIDGE_PASSTHROUGH"
 
+var errHubUnauthorized = errors.New("hub unauthorized (token mismatch)")
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--proxy" {
+		os.Exit(runProxy())
+	}
+
 	if os.Getenv(passthroughEnv) == "1" {
-		fatalNotice("tty-bridge-shim 检测到递归调用，已中止。请检查 config.json 中的 putty_path / winscp_path 配置。")
+		fatalNotice("tty-bridge-shim 检测到递归调用，已中止，请检查 config.json 中的 putty_path / winscp_path 配置")
 		os.Exit(1)
 	}
 
@@ -35,8 +42,8 @@ func main() {
 	parsed := parser.Parse(args)
 
 	if cfg.Shim.Mode == config.ModePassthrough {
-		logShim("passthrough mode active; forwarding to original client (%s)", parsed.ClientHint)
-		runOriginalOrAlert(cfg, parsed.ClientHint, args, "当前处于 passthrough 模式，但未配置原版客户端路径")
+		logShim("local passthrough mode active; forwarding to original client (%s)", parsed.ClientHint)
+		runOriginalOrAlert(cfg, parsed.ClientHint, args, "当前处于透传模式，但未配置原版客户端路径")
 		return
 	}
 
@@ -46,86 +53,102 @@ func main() {
 		return
 	}
 
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Hub.Port)
-	if err := ensureHubRunning(cfg, baseURL); err != nil {
-		logShim("hub unavailable (%v), attempting fail-open", err)
-		runOriginalOrAlert(cfg, parsed.ClientHint, args, "Hub 启动失败且未配置原版客户端路径: "+err.Error())
+	baseURL, token := cfg.EffectiveClient()
+	mode, err := fetchHubMode(baseURL, token)
+	if errors.Is(err, errHubUnauthorized) {
+		logShim("hub token rejected (%s)", baseURL)
+		fatalNotice("Hub Token 校验失败，请核对 config.json 中的 client.token")
+		os.Exit(1)
+	}
+	if err != nil {
+		logShim("hub unreachable (%s: %v), attempting fail-open", baseURL, err)
+		runOriginalOrAlert(cfg, parsed.ClientHint, args, "无法连接 Hub 且未配置原版客户端路径: "+err.Error())
+		return
+	}
+	if mode == config.ModePassthrough {
+		logShim("hub passthrough mode active; forwarding to original client (%s)", parsed.ClientHint)
+		runOriginalOrAlert(cfg, parsed.ClientHint, args, "Hub 当前处于透传模式，但未配置原版客户端路径")
 		return
 	}
 
-	// Reload config in case Hub just initialized the token on first startup.
-	if fresh, err := config.Load(); err == nil && fresh.Hub.Token != "" {
-		cfg = fresh
+	if !isLocalHub(baseURL) {
+		if err := ensureProxyRunning(); err != nil {
+			logShim("local proxy unavailable (%v), attempting fail-open", err)
+			runOriginalOrAlert(cfg, parsed.ClientHint, args, "本地代理未就绪且未配置原版客户端路径: "+err.Error())
+			return
+		}
+		parsed.Spec.UseProxy = true
 	}
 
-	sessionID, err := createSession(baseURL, cfg.Hub.Token, parsed.Spec)
+	sessionID, err := createSession(baseURL, token, parsed.Spec)
 	if err != nil {
 		logShim("create session %s://%s:%d failed: %v", parsed.Spec.Proto, parsed.Spec.Host, parsed.Spec.Port, err)
 		fatalNotice(fmt.Sprintf("连接 %s://%s:%d 失败：\n%v", parsed.Spec.Proto, parsed.Spec.Host, parsed.Spec.Port, err))
 		os.Exit(1)
 	}
 
-	logShim("attached session %s -> %s://%s:%d (user=%s)", sessionID, parsed.Spec.Proto, parsed.Spec.Host, parsed.Spec.Port, parsed.Spec.User)
-
-	toastMsg := fmt.Sprintf("tty-bridge 已连接 %s · %s:%d", sessionID, parsed.Spec.Host, parsed.Spec.Port)
-	if cfg.Shim.HoldUntilClose {
-		go showToast(toastMsg)
-		waitSession(baseURL, cfg.Hub.Token, sessionID)
-	} else {
-		showToast(toastMsg)
-	}
+	logShim("attached session %s -> %s://%s:%d (user=%s proxy=%v)", sessionID, parsed.Spec.Proto, parsed.Spec.Host, parsed.Spec.Port, parsed.Spec.User, parsed.Spec.UseProxy)
+	showToast(fmt.Sprintf("tty-bridge 已连接 %s · %s:%d", sessionID, parsed.Spec.Host, parsed.Spec.Port))
 }
 
-func ensureHubRunning(cfg *config.Config, baseURL string) error {
-	if isHubHealthy(baseURL) {
+func isLocalHub(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func fetchHubMode(baseURL, token string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/mode", nil)
+	if err != nil {
+		return "", err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", errHubUnauthorized
+	}
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("http %d", resp.StatusCode)
+	}
+	var out struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out); err != nil {
+		return "", err
+	}
+	return out.Mode, nil
+}
+
+func ensureProxyRunning() error {
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", config.DefaultProxyPort)
+	if isHealthy(proxyURL) {
 		return nil
 	}
-
-	// Prefer triggering the installed Scheduled Task so Hub runs cleanly outside bastion Job Objects.
-	if cfg.Shim.TaskName != "" {
-		if err := triggerScheduledTask(cfg.Shim.TaskName); err == nil {
-			if waitHubHealthy(baseURL, 4*time.Second) {
-				return nil
-			}
-		}
-	}
-
-	hubExe := resolveHubExe(cfg)
-	if hubExe == "" {
-		return errors.New("未找到 tty-bridge.exe")
-	}
-	if err := launchDetachedHub(hubExe); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		return err
 	}
-	if !waitHubHealthy(baseURL, 5*time.Second) {
-		return errors.New("Hub 启动超时（5s 内 /healthz 无响应）")
+	if err := launchDetached(exe, "--proxy"); err != nil {
+		return err
+	}
+	if !waitHealthy(proxyURL, 2500*time.Millisecond) {
+		return errors.New("本地代理启动超时")
 	}
 	return nil
 }
 
-func resolveHubExe(cfg *config.Config) string {
-	if cfg.Shim.HubExePath != "" {
-		if _, err := os.Stat(cfg.Shim.HubExePath); err == nil {
-			return cfg.Shim.HubExePath
-		}
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	candidate := filepath.Join(filepath.Dir(self), "tty-bridge.exe")
-	if _, err := os.Stat(candidate); err == nil {
-		return candidate
-	}
-	candidateUnix := filepath.Join(filepath.Dir(self), "tty-bridge")
-	if _, err := os.Stat(candidateUnix); err == nil {
-		return candidateUnix
-	}
-	return ""
-}
-
-func isHubHealthy(baseURL string) bool {
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+func isHealthy(baseURL string) bool {
+	client := &http.Client{Timeout: 600 * time.Millisecond}
 	resp, err := client.Get(baseURL + "/healthz")
 	if err != nil {
 		return false
@@ -134,13 +157,13 @@ func isHubHealthy(baseURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func waitHubHealthy(baseURL string, maxWait time.Duration) bool {
+func waitHealthy(baseURL string, maxWait time.Duration) bool {
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
-		if isHubHealthy(baseURL) {
+		if isHealthy(baseURL) {
 			return true
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 	return false
 }
@@ -184,21 +207,6 @@ func createSession(baseURL, token string, spec *parser.TargetSpec) (string, erro
 	return meta.ID, nil
 }
 
-func waitSession(baseURL, token, id string) {
-	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sessions/"+id+"/wait", nil)
-	if err != nil {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	client := &http.Client{Timeout: 0}
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-}
-
 func runOriginalOrAlert(cfg *config.Config, clientHint string, args []string, fallbackMsg string) {
 	target := cfg.Shim.PuttyPath
 	if clientHint == "winscp" {
@@ -211,7 +219,7 @@ func runOriginalOrAlert(cfg *config.Config, clientHint string, args []string, fa
 	}
 	if isSameExecutable(target) {
 		logShim("refusing recursive passthrough to %s", target)
-		fatalNotice("原版客户端路径指向了 tty-bridge-shim 自身，请修正 config.json。")
+		fatalNotice("原版客户端路径指向了 tty-bridge-shim 自身，请修正 config.json")
 		os.Exit(1)
 	}
 
@@ -237,8 +245,8 @@ func isSameExecutable(target string) bool {
 	return os.SameFile(fi1, fi2)
 }
 
-func logShim(format string, args ...any) {
-	p, err := config.LogPath("shim.log")
+func appendLog(file, format string, args ...any) {
+	p, err := config.LogPath(file)
 	if err != nil {
 		return
 	}
@@ -249,6 +257,10 @@ func logShim(format string, args ...any) {
 	}
 	defer f.Close()
 	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
+func logShim(format string, args ...any) {
+	appendLog("shim.log", format, args...)
 }
 
 func fatalNotice(msg string) {
