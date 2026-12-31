@@ -32,12 +32,12 @@ type TargetSpec struct {
 
 type Result struct {
 	Spec              *TargetSpec
-	ClientHint        string // "putty" | "winscp" | "uri"
+	ClientHint        string // "putty" | "winscp" | "xshell" | "uri"
 	Passthrough       bool
 	PassthroughReason string
 }
 
-// Parse normalizes PuTTY, WinSCP, and standard ssh:// / sftp:// command-line arguments.
+// Parse normalizes PuTTY, WinSCP, Xshell, and standard ssh:// / sftp:// command-line arguments.
 // Unknown proprietary flags or unsupported protocols are marked Passthrough=true so the caller
 // can Fail-Open to the original GUI client without consuming one-time bastion credentials.
 func Parse(args []string) Result {
@@ -47,7 +47,7 @@ func Parse(args []string) Result {
 
 	for _, a := range args {
 		low := strings.ToLower(a)
-		if isURIArg(low) || isWinSCPFlag(low) {
+		if isURIArg(low) || isWinSCPFlag(low) || isXshellFlag(low) {
 			return parseWinSCPOrURI(args)
 		}
 	}
@@ -64,6 +64,10 @@ func isURIArg(low string) bool {
 	return false
 }
 
+func isXshellFlag(low string) bool {
+	return low == "-url" || low == "-newtab" || low == "-newwin"
+}
+
 func isWinSCPFlag(low string) bool {
 	if isSafeWinSCPFlag(low) || low == "/rawsettings" || low == "/command" {
 		return true
@@ -77,24 +81,80 @@ func isWinSCPFlag(low string) bool {
 }
 
 func parseWinSCPOrURI(args []string) Result {
-	res := Result{ClientHint: "winscp"}
-	var rawURI string
 	hasWinSCPSwitch := false
+	hasXshellSwitch := false
+	hasSSHURI := false
+	for _, a := range args {
+		low := strings.ToLower(a)
+		switch {
+		case isWinSCPFlag(low):
+			hasWinSCPSwitch = true
+		case isXshellFlag(low):
+			hasXshellSwitch = true
+		case strings.HasPrefix(low, "ssh://"):
+			hasSSHURI = true
+		}
+	}
+
+	hint := "winscp"
+	if hasXshellSwitch && !hasWinSCPSwitch {
+		hint = "xshell"
+	} else if hasSSHURI && !hasWinSCPSwitch {
+		hint = "uri"
+	}
+	fail := func(reason string) Result {
+		return Result{
+			ClientHint:        hint,
+			Passthrough:       true,
+			PassthroughReason: reason,
+		}
+	}
+
+	var rawURI string
+	var title string
+	acceptURI := func(raw string) (Result, bool) {
+		low := strings.ToLower(raw)
+		if strings.HasPrefix(low, "sftp://") || strings.HasPrefix(low, "ssh://") {
+			rawURI = raw
+			return Result{}, false
+		}
+		if strings.Contains(raw, "://") {
+			return fail("unsupported URI scheme: " + schemeOf(raw)), true
+		}
+		return fail("unrecognized -url target: " + redactArg(raw)), true
+	}
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		low := strings.ToLower(arg)
 
 		if strings.Contains(arg, "://") {
-			if strings.HasPrefix(low, "sftp://") || strings.HasPrefix(low, "ssh://") {
-				rawURI = arg
-				continue
+			if r, failed := acceptURI(arg); failed {
+				return r
 			}
-			return Result{
-				ClientHint:        "winscp",
-				Passthrough:       true,
-				PassthroughReason: "unsupported URI scheme: " + schemeOf(arg),
+			continue
+		}
+
+		// Xshell switches: -url <uri>, -newtab [title], -newwin
+		if low == "-url" {
+			if i+1 >= len(args) {
+				return fail("missing value for -url")
 			}
+			i++
+			if r, failed := acceptURI(args[i]); failed {
+				return r
+			}
+			continue
+		}
+		if low == "-newtab" {
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.HasPrefix(args[i+1], "/") && !strings.Contains(args[i+1], "://") {
+				i++
+				title = strings.TrimSpace(args[i])
+			}
+			continue
+		}
+		if low == "-newwin" {
+			continue
 		}
 
 		// Proprietary WinSCP switches that must Fail-Open
@@ -103,63 +163,47 @@ func parseWinSCPOrURI(args []string) Result {
 			low == "/command" ||
 			strings.HasPrefix(low, "/privatekey=") ||
 			strings.HasPrefix(low, "/certificate=") {
-			return Result{
-				ClientHint:        "winscp",
-				Passthrough:       true,
-				PassthroughReason: "proprietary WinSCP option: " + redactArg(arg),
-			}
+			return fail("proprietary WinSCP option: " + redactArg(arg))
 		}
 
 		// /rawsettings Key=Val... : Fail-Open if proxy/tunnel settings are present, otherwise safely ignore
 		if low == "/rawsettings" {
-			hasWinSCPSwitch = true
 			for i+1 < len(args) && !strings.HasPrefix(args[i+1], "/") && !strings.Contains(args[i+1], "://") {
 				i++
 				kvLow := strings.ToLower(args[i])
 				if strings.HasPrefix(kvLow, "proxy") || strings.HasPrefix(kvLow, "tunnel") {
-					return Result{
-						ClientHint:        "winscp",
-						Passthrough:       true,
-						PassthroughReason: "WinSCP proxy/tunnel rawsetting: " + redactArg(args[i]),
-					}
+					return fail("WinSCP proxy/tunnel rawsetting: " + redactArg(args[i]))
 				}
 			}
 			continue
 		}
 
-		if isSafeWinSCPFlag(low) {
-			hasWinSCPSwitch = true
+		if strings.HasPrefix(low, "/sessionname=") {
+			if v := strings.TrimSpace(arg[len("/sessionname="):]); v != "" {
+				title = v
+			}
 			continue
 		}
 
-		return Result{
-			ClientHint:        "winscp",
-			Passthrough:       true,
-			PassthroughReason: "unrecognized WinSCP argument: " + redactArg(arg),
+		if isSafeWinSCPFlag(low) {
+			continue
 		}
+
+		return fail("unrecognized argument: " + redactArg(arg))
 	}
 
 	if rawURI == "" {
-		return Result{
-			ClientHint:        "winscp",
-			Passthrough:       true,
-			PassthroughReason: "no sftp:// or ssh:// URI found",
-		}
+		return fail("no sftp:// or ssh:// URI found")
 	}
 
 	spec, err := ParseURI(rawURI)
 	if err != nil {
-		return Result{
-			ClientHint:        "winscp",
-			Passthrough:       true,
-			PassthroughReason: "URI parse failed: " + err.Error(),
-		}
+		return fail("URI parse failed: " + err.Error())
 	}
-	if spec.Proto == ProtoSSH && !hasWinSCPSwitch {
-		res.ClientHint = "uri"
+	if title != "" && spec.Title == "" {
+		spec.Title = title
 	}
-	res.Spec = spec
-	return res
+	return Result{Spec: spec, ClientHint: hint}
 }
 
 func isSafeWinSCPFlag(low string) bool {
@@ -169,7 +213,7 @@ func isSafeWinSCPFlag(low string) bool {
 	}
 	prefixes := []string{
 		"/hostkey=", "/timeout=", "/log=", "/xmllog=", "/loglevel=",
-		"/logsize=", "/passive=",
+		"/logsize=", "/passive=", "/sessionname=",
 	}
 	for _, p := range prefixes {
 		if strings.HasPrefix(low, p) {
@@ -252,6 +296,13 @@ func parsePuTTY(args []string) Result {
 
 	if hostArg == "" {
 		return puttyFail("missing target host")
+	}
+	if strings.Contains(hostArg, "://") {
+		return Result{
+			ClientHint:        "uri",
+			Passthrough:       true,
+			PassthroughReason: "unsupported URI scheme: " + schemeOf(hostArg),
+		}
 	}
 
 	if at := strings.LastIndex(hostArg, "@"); at != -1 {

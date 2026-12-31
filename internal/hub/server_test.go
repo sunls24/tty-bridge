@@ -245,9 +245,13 @@ func TestEndToEndHubAuthSSHSFTPAndWS(t *testing.T) {
 		Port:     port,
 		User:     "ops",
 		Password: "p@ss#123@Encrypted",
+		Title:    "192.168.107.4",
 	})
 	if err != nil {
 		t.Fatalf("CreateSession SFTP: %v", err)
+	}
+	if sftpMeta.Title != "192.168.107.4" {
+		t.Fatalf("expected sftp title preserved, got %+v", sftpMeta)
 	}
 	payload := bytes.Repeat([]byte("tty-bridge-sftp-stream-"), 1024)
 	subDir := filepath.ToSlash(filepath.Join(sftpRoot, "sub"))

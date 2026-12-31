@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ var ErrIsDirectory = errors.New("remote path is a directory")
 // SFTPSession maintains a persistent SFTP connection over a single SSH transport.
 type SFTPSession struct {
 	id      string
+	title   string
 	host    string
 	port    int
 	user    string
@@ -68,6 +70,7 @@ func NewSFTPSession(ctx context.Context, id string, spec *parser.TargetSpec, onC
 
 	s := &SFTPSession{
 		id:         id,
+		title:      strings.TrimSpace(spec.Title),
 		host:       spec.Host,
 		port:       spec.Port,
 		user:       spec.User,
@@ -83,6 +86,15 @@ func NewSFTPSession(ctx context.Context, id string, spec *parser.TargetSpec, onC
 	go startKeepAlive(sshClient, s.stopKA, func(reason string) {
 		s.Close(reason)
 	})
+
+	go func() {
+		waitErr := sftpClient.Wait()
+		reason := "sftp closed"
+		if waitErr != nil {
+			reason = "sftp closed: " + waitErr.Error()
+		}
+		s.markClosed(reason)
+	}()
 
 	go func() {
 		waitErr := sshClient.Wait()
@@ -108,8 +120,9 @@ func (s *SFTPSession) markClosed(reason string) {
 		s.mu.Unlock()
 
 		close(s.stopKA)
-		_ = s.sftpClient.Close()
+		// Close SSH transport first so sftpClient.recv() unblocks immediately even on half-open links.
 		_ = s.sshClient.Close()
+		_ = s.sftpClient.Close()
 
 		if s.onClose != nil {
 			s.onClose(s.id)
@@ -134,6 +147,7 @@ func (s *SFTPSession) Meta() Meta {
 	return Meta{
 		ID:           s.id,
 		Proto:        parser.ProtoSFTP,
+		Title:        s.title,
 		Capabilities: []string{CapFile},
 		Host:         s.host,
 		Port:         s.port,
@@ -198,10 +212,17 @@ func (s *SFTPSession) Upload(ctx context.Context, remotePath string, r io.Reader
 	if remotePath == "" {
 		return 0, errors.New("remote path is required")
 	}
-	if dir := path.Dir(remotePath); dir != "." && dir != "/" {
-		_ = s.sftpClient.MkdirAll(dir)
+	openWrite := func() (*sftp.File, error) {
+		return s.sftpClient.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	}
-	f, err := s.sftpClient.Create(remotePath)
+	f, err := openWrite()
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if dir := path.Dir(remotePath); dir != "." && dir != "/" {
+			if mkErr := s.sftpClient.MkdirAll(dir); mkErr == nil {
+				f, err = openWrite()
+			}
+		}
+	}
 	if err != nil {
 		return 0, fmt.Errorf("create remote %s: %w", remotePath, err)
 	}
@@ -220,6 +241,8 @@ func (s *SFTPSession) Upload(ctx context.Context, remotePath string, r io.Reader
 }
 
 // OpenRead opens a regular remote file and verifies it is not a directory before streaming.
+// Prefers path-based Stat (SSH_FXP_STAT) over f.Stat (SSH_FXP_FSTAT) for compatibility with
+// bastion SFTP gateways that do not implement FSTAT.
 func (s *SFTPSession) OpenRead(ctx context.Context, remotePath string) (io.ReadCloser, FileEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, FileEntry{}, err
@@ -231,24 +254,33 @@ func (s *SFTPSession) OpenRead(ctx context.Context, remotePath string) (io.ReadC
 	if remotePath == "" {
 		return nil, FileEntry{}, errors.New("remote path is required")
 	}
+
+	fi, statErr := s.sftpClient.Stat(remotePath)
+	if statErr == nil {
+		if fi.IsDir() {
+			return nil, FileEntry{}, ErrIsDirectory
+		}
+	} else if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, os.ErrPermission) {
+		return nil, FileEntry{}, fmt.Errorf("stat remote %s: %w", remotePath, statErr)
+	}
+
 	f, err := s.sftpClient.Open(remotePath)
 	if err != nil {
 		return nil, FileEntry{}, fmt.Errorf("open remote %s: %w", remotePath, err)
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, FileEntry{}, fmt.Errorf("stat remote %s: %w", remotePath, err)
-	}
-	if fi.IsDir() {
-		_ = f.Close()
-		return nil, FileEntry{}, ErrIsDirectory
+	if fi != nil {
+		return f, FileEntry{
+			Name:    fi.Name(),
+			Size:    fi.Size(),
+			Mode:    fi.Mode().String(),
+			IsDir:   false,
+			ModTime: fi.ModTime(),
+		}, nil
 	}
 	return f, FileEntry{
-		Name:    fi.Name(),
-		Size:    fi.Size(),
-		Mode:    fi.Mode().String(),
-		IsDir:   false,
-		ModTime: fi.ModTime(),
+		Name:  path.Base(remotePath),
+		Size:  -1,
+		Mode:  "-rw-r--r--",
+		IsDir: false,
 	}, nil
 }

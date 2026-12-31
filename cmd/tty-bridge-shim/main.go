@@ -28,7 +28,7 @@ func main() {
 	}
 
 	if os.Getenv(passthroughEnv) == "1" {
-		fatalNotice("tty-bridge-shim 检测到递归调用，已中止，请检查 config.json 中的 putty_path / winscp_path 配置")
+		fatalNotice("tty-bridge-shim 检测到递归调用，已中止，请检查 config.json 中的 putty_path / winscp_path / xshell_path 配置")
 		os.Exit(1)
 	}
 
@@ -209,8 +209,15 @@ func createSession(baseURL, token string, spec *parser.TargetSpec) (string, erro
 
 func runOriginalOrAlert(cfg *config.Config, clientHint string, args []string, fallbackMsg string) {
 	target := cfg.Shim.PuttyPath
-	if clientHint == "winscp" {
+	switch clientHint {
+	case "winscp":
 		target = cfg.Shim.WinSCPPath
+	case "xshell":
+		target = cfg.Shim.XshellPath
+	case "uri":
+		if cfg.Shim.XshellPath != "" {
+			target = cfg.Shim.XshellPath
+		}
 	}
 	if target == "" {
 		logShim("original client path missing for hint=%s", clientHint)

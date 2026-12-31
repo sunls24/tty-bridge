@@ -35,6 +35,7 @@ type ShimConfig struct {
 	Mode       string `json:"mode"`
 	PuttyPath  string `json:"putty_path,omitempty"`
 	WinSCPPath string `json:"winscp_path,omitempty"`
+	XshellPath string `json:"xshell_path,omitempty"`
 }
 
 type ClientConfig struct {

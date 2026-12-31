@@ -9,12 +9,13 @@ import (
 
 func TestParseWinSCPAndPassthrough(t *testing.T) {
 	raw := "sftp://ZGVmYXVsdEA2YjJmODA5:p@ss#1?a%ZZ:x+1@Encrypted@10.0.0.10:2222/root"
-	res := Parse([]string{raw, "/hostkey=*", "/timeout=30"})
+	res := Parse([]string{raw, "/hostkey=*", "/timeout=30", "/sessionname=192.168.107.3"})
 	if res.Passthrough {
 		t.Fatalf("unexpected passthrough: %s", res.PassthroughReason)
 	}
 	if res.Spec.Proto != ProtoSFTP || res.Spec.Host != "10.0.0.10" || res.Spec.Port != 2222 ||
-		res.Spec.User != "ZGVmYXVsdEA2YjJmODA5" || res.Spec.Password != "p@ss#1?a%ZZ:x+1@Encrypted" || res.Spec.InitDir != "/root" {
+		res.Spec.User != "ZGVmYXVsdEA2YjJmODA5" || res.Spec.Password != "p@ss#1?a%ZZ:x+1@Encrypted" ||
+		res.Spec.InitDir != "/root" || res.Spec.Title != "192.168.107.3" {
 		t.Fatalf("unexpected spec: %+v", res.Spec)
 	}
 
@@ -70,6 +71,29 @@ func TestParsePuTTYAndPwFile(t *testing.T) {
 	} {
 		if r := Parse(args); !r.Passthrough {
 			t.Fatalf("expected passthrough for %v", args)
+		}
+	}
+}
+
+func TestParseXshell(t *testing.T) {
+	r := Parse([]string{"-newwin", "-newtab", "prod-app", "-url", "ssh://ops:p@ss#1@10.0.0.30:2222"})
+	if r.Passthrough || r.Spec == nil || r.ClientHint != "xshell" ||
+		r.Spec.Proto != ProtoSSH || r.Spec.Host != "10.0.0.30" || r.Spec.Port != 2222 ||
+		r.Spec.User != "ops" || r.Spec.Password != "p@ss#1" || r.Spec.Title != "prod-app" {
+		t.Fatalf("unexpected xshell parse result: %+v spec=%+v", r, r.Spec)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		hint string
+	}{
+		{[]string{"-f", "login.vbs", "-url", "ssh://ops:pw@10.0.0.30:22"}, "xshell"},
+		{[]string{"ssh://ops:pw@10.0.0.30:22", "-f", "login.vbs"}, "uri"},
+		{[]string{"telnet://ops:pw@10.0.0.30:23"}, "uri"},
+	} {
+		r := Parse(tc.args)
+		if !r.Passthrough || r.ClientHint != tc.hint {
+			t.Fatalf("expected %s passthrough for %v, got %+v", tc.hint, tc.args, r)
 		}
 	}
 }
